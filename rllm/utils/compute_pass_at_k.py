@@ -30,7 +30,7 @@ def compute_pass_at_k(results):
 
     # Calculate pass@1 and pass@16
     total_problems = len(problem_correct_map)
-    pass_at_1 = sum(problem_correct_map.values()) / sum(problem_total_map.values())
+    pass_at_1 = sum(correct / problem_total_map[problem] for problem, correct in problem_correct_map.items()) / total_problems
     pass_at_k = sum(1 for problem, correct in problem_correct_map.items() if correct > 0) / total_problems
 
     print("Total unique problems:", total_problems)
