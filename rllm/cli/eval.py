@@ -234,7 +234,7 @@ def _run_eval(
         _is_harbor_source = bool(catalog_entry) and catalog_entry.get("source", "").startswith("harbor:")
 
         # Require Docker only when execution lands on the local daemon; a remote
-        # backend (modal/daytona) pulls the task's image in the cloud.
+        # backend (modal/daytona/kosa8) pulls the task's image in the cloud.
         _eff_backend = (agent_metadata or {}).get("sandbox_backend")
         _runs_on_local_docker = _eff_backend in (None, "docker")
         if (_is_harbor_agent or _is_harbor_source) and _runs_on_local_docker:
@@ -551,8 +551,8 @@ def _run_eval(
     "--sandbox-backend",
     "sandbox_backend",
     default=None,
-    type=click.Choice(["docker", "local", "modal", "daytona", "e2b", "runloop", "gke", "apple-container"], case_sensitive=False),
-    help="Sandbox/environment backend. For Harbor agents: docker, daytona, modal, e2b, etc. For sandboxed agents: docker, local, modal.",
+    type=click.Choice(["docker", "local", "modal", "daytona", "kosa8", "e2b", "runloop", "gke", "apple-container"], case_sensitive=False),
+    help="Sandbox/environment backend. For Harbor agents: docker, daytona, modal, e2b, etc. For sandboxed agents: docker, local, modal, daytona, kosa8.",
 )
 @click.option("--sandbox-concurrency", "sandbox_concurrency", default=None, type=int, help="Override max concurrent sandboxes (default: agent's max_concurrent).")
 @click.option(
