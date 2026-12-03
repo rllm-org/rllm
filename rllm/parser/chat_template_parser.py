@@ -265,56 +265,54 @@ class DeepseekQwenChatTemplateParser(ChatTemplateParser):
         reasoning = (message.get("reasoning", None) or "").strip()
         tool_calls = message.get("tool_calls", None) or []
 
-        if not accumulate_reasoning:
-            return self.assistant_token + content + self.eos_token
-        elif not reasoning:
-            return self.assistant_token + "<think>\n" + content + self.eos_token
-        else:
-            result = self.assistant_token
-
-            if reasoning and accumulate_reasoning:
-                result += "<think>\n" + reasoning
+        result = self.assistant_token
+        if accumulate_reasoning:
+            result += "<think>\n"
+            if reasoning:
+                result += reasoning
                 if content:
                     result += "\n</think>\n\n"
 
-            if content:
-                result += content
-                if tool_calls:
-                    result += "\n"
-
+        if content:
+            result += content
             if tool_calls:
-                try:
-                    tool_calls_strs = []
-                    for tool_call in tool_calls:
-                        if isinstance(tool_call, ToolCall):
-                            tool_call_dict = tool_call.to_dict()
-                        elif isinstance(tool_call, dict) and "function" in tool_call:
-                            tool_call_dict = tool_call["function"]
-                        else:
-                            tool_call_dict = tool_call
-                        # Avoid mutating original message structures by parsing into a local variable
-                        arguments_obj = tool_call_dict.get("arguments")
-                        if isinstance(arguments_obj, str):
-                            try:
-                                arguments_obj = json.loads(arguments_obj)
-                            except json.JSONDecodeError:
-                                pass
-                        tool_call_json = f"```json\n{json.dumps(arguments_obj)}\n```"
-                        tool_call_str = f"{self.tool_parser.tool_call_begin}function{self.tool_parser.tool_sep}{tool_call_dict['name']}\n{tool_call_json}\n{self.tool_parser.tool_call_end}"
-                        tool_calls_strs.append(tool_call_str)
-                    joined_calls_str = "\n".join(tool_calls_strs)
-                    tool_calls_str = f"{self.tool_parser.tool_calls_begin}\n{joined_calls_str}\n{self.tool_parser.tool_calls_end}"
-                except Exception as e:
-                    import traceback
+                result += "\n"
 
-                    traceback.print_exc()
-                    logger.error(f"Failed to format tool calls: {e}")
-                    tool_calls_str = ""
+        # Tool calls are part of the visible answer, so keep them whether or not reasoning is accumulated.
+        if tool_calls:
+            result += self._format_tool_calls(tool_calls)
 
-                result += tool_calls_str
+        result += self.eos_token
+        return result
 
-            result += self.eos_token
-            return result
+    def _format_tool_calls(self, tool_calls):
+        try:
+            tool_calls_strs = []
+            for tool_call in tool_calls:
+                if isinstance(tool_call, ToolCall):
+                    tool_call_dict = tool_call.to_dict()
+                elif isinstance(tool_call, dict) and "function" in tool_call:
+                    tool_call_dict = tool_call["function"]
+                else:
+                    tool_call_dict = tool_call
+                # Avoid mutating original message structures by parsing into a local variable
+                arguments_obj = tool_call_dict.get("arguments")
+                if isinstance(arguments_obj, str):
+                    try:
+                        arguments_obj = json.loads(arguments_obj)
+                    except json.JSONDecodeError:
+                        pass
+                tool_call_json = f"```json\n{json.dumps(arguments_obj)}\n```"
+                tool_call_str = f"{self.tool_parser.tool_call_begin}function{self.tool_parser.tool_sep}{tool_call_dict['name']}\n{tool_call_json}\n{self.tool_parser.tool_call_end}"
+                tool_calls_strs.append(tool_call_str)
+            joined_calls_str = "\n".join(tool_calls_strs)
+            return f"{self.tool_parser.tool_calls_begin}\n{joined_calls_str}\n{self.tool_parser.tool_calls_end}"
+        except Exception as e:
+            import traceback
+
+            traceback.print_exc()
+            logger.error(f"Failed to format tool calls: {e}")
+            return ""
 
     def parse_tool(self, message):
         tool_outputs: list[ToolOutput | dict] = message.get("tool_outputs", [])
