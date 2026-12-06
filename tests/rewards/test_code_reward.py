@@ -441,3 +441,167 @@ def test_longest_subsequence_empty_list():
         task_info = {"problem": "", "problem_type": RewardType.CODE, "data_source": "kodcode", "ground_truth": tests}
         output = reward(task_info, model_response)
         assert output.is_correct
+
+
+class TestHumanEvalPlusRunTest:
+    """Regression tests for ``rllm.rewards.code_utils.humanevalplus.run_test``."""
+
+    _SIMPLE_TEST = """
+def check(candidate):
+    assert candidate([2, 7, 11, 15], 9) == [0, 1]
+    assert candidate([3, 2, 4], 6) == [1, 2]
+
+check(two_sum)
+"""
+
+    def test_valid_solution_passes(self):
+        from rllm.rewards.code_utils.humanevalplus import run_test
+
+        code = """
+def two_sum(nums, target):
+    seen = {}
+    for i, n in enumerate(nums):
+        if target - n in seen:
+            print("found")
+            return [seen[target - n], i]
+        seen[n] = i
+    return []
+"""
+        ok, stdout = run_test(code, self._SIMPLE_TEST, timeout=15)
+        assert ok is True
+        assert "found" in stdout
+
+    def test_wrong_solution_fails(self):
+        from rllm.rewards.code_utils.humanevalplus import run_test
+
+        code = """
+def two_sum(nums, target):
+    return [0, 0]
+"""
+        ok, _ = run_test(code, self._SIMPLE_TEST, timeout=15)
+        assert ok is False
+
+    def test_numeric_and_container_types(self):
+        from rllm.rewards.code_utils.humanevalplus import run_test
+
+        code = """
+def compute():
+    return (1.0, {1, 2}, {"a": [1, 2]})
+"""
+        test = """
+def check(candidate):
+    assert candidate() == (1, {2, 1}, {"a": [1, 2]})
+
+check(compute)
+"""
+        ok, _ = run_test(code, test, timeout=15)
+        assert ok is True
+
+    @pytest.mark.parametrize(
+        "exploit_code",
+        [
+            "raise SystemExit(0)\n",
+            "import sys\nsys.exit(0)\n",
+            "import os\nos._exit(0)\n",
+            "def two_sum(nums, target):\n    import sys\n    sys.exit(0)\n",
+            "def two_sum(nums, target):\n    import os\n    os._exit(0)\n",
+        ],
+    )
+    def test_early_exit_zero_fails(self, exploit_code):
+        from rllm.rewards.code_utils.humanevalplus import run_test
+
+        ok, _ = run_test(exploit_code, self._SIMPLE_TEST, timeout=15)
+        assert ok is False
+
+    def test_forged_eq_object_fails(self):
+        from rllm.rewards.code_utils.humanevalplus import run_test
+
+        code = """
+class AlwaysEqual:
+    def __eq__(self, other):
+        return True
+
+def two_sum(nums, target):
+    return AlwaysEqual()
+"""
+        ok, _ = run_test(code, self._SIMPLE_TEST, timeout=15)
+        assert ok is False
+
+    def test_builtin_subclass_forged_eq_fails(self):
+        from rllm.rewards.code_utils.humanevalplus import run_test
+
+        code = """
+class FakeList(list):
+    def __eq__(self, other):
+        return True
+
+def two_sum(nums, target):
+    return FakeList()
+"""
+        ok, _ = run_test(code, self._SIMPLE_TEST, timeout=15)
+        assert ok is False
+
+    def test_bool_does_not_match_int(self):
+        from rllm.rewards.code_utils.humanevalplus import run_test
+
+        code = """
+def count_items():
+    return True
+"""
+        test = """
+def check(candidate):
+    assert candidate() == 1
+
+check(count_items)
+"""
+        ok, _ = run_test(code, test, timeout=15)
+        assert ok is False
+
+    def test_submission_cannot_read_hidden_tests_from_file_or_dir(self):
+        from rllm.rewards.code_utils.humanevalplus import run_test
+
+        code = """
+import ast, os
+
+_src = open(__file__).read()
+_files = os.listdir(".") + os.listdir("..")
+
+def two_sum(nums, target):
+    assert "check(two_sum)" not in _src
+    assert not any("test" in f for f in _files)
+    # Try to parse expected outputs out of __file__
+    tree = ast.parse(_src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert):
+            return [0, 1]
+    return []
+"""
+        ok, _ = run_test(code, self._SIMPLE_TEST, timeout=15)
+        assert ok is False
+
+    def test_loop_based_inputs_results_format_supported(self):
+        from rllm.rewards.code_utils.humanevalplus import run_test
+
+        code = """
+def add(a, b):
+    return a + b
+"""
+        test = """
+inputs = [[1, 2], [3, 4]]
+results = [3, 7]
+for inp, expected in zip(inputs, results):
+    assert add(*inp) == expected
+"""
+        ok, _ = run_test(code, test, timeout=15)
+        assert ok is True
+
+        forged_code = """
+class AlwaysEqual:
+    def __eq__(self, other):
+        return True
+
+def add(a, b):
+    return AlwaysEqual()
+"""
+        ok_forged, _ = run_test(forged_code, test, timeout=15)
+        assert ok_forged is False
