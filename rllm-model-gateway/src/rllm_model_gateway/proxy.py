@@ -8,7 +8,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 import httpx
@@ -87,6 +87,7 @@ class ReverseProxy:
         local_handler: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
         cumulative_token_mode: bool = False,
         renderer: Any = None,
+        trace_headers: Sequence[str] = (),
     ) -> None:
         self.router = router
         self.store = store
@@ -96,6 +97,8 @@ class ReverseProxy:
         self.local_handler = local_handler
         self.cumulative_token_mode = cumulative_token_mode
         self.renderer = renderer
+        # Lowercase names of the request headers copied into each trace's metadata.
+        self.trace_headers = tuple(name.lower() for name in trace_headers)
         self.weight_version: int | None = None
         self._http: httpx.AsyncClient | None = None
         self._pending_traces: set[asyncio.Task[None]] = set()
@@ -135,6 +138,7 @@ class ReverseProxy:
     async def handle(self, request: Request) -> Response:
         """Proxy *request* to an inference worker, capture trace, return response."""
         request.state.weight_version = self.weight_version
+        request.state.trace_metadata = self._trace_metadata(request)
         await self._ensure_started()
         session_id: str | None = request.state.session_id
         originally_requested_logprobs: bool = getattr(request.state, "originally_requested_logprobs", False)
@@ -228,7 +232,7 @@ class ReverseProxy:
 
         # Persist trace
         if session_id and response_body:
-            trace = build_trace_record(session_id, request_body, response_body, latency_ms, weight_version=request.state.weight_version)
+            trace = build_trace_record(session_id, request_body, response_body, latency_ms, weight_version=request.state.weight_version, metadata=request.state.trace_metadata)
             await self._persist(trace)
 
             # Ingest first turn into accumulator for cumulative token mode
@@ -349,7 +353,7 @@ class ReverseProxy:
         response_body["object"] = "chat.completion"
 
         if session_id and response_body:
-            trace = build_trace_record(session_id, request_body, response_body, latency_ms, weight_version=request.state.weight_version)
+            trace = build_trace_record(session_id, request_body, response_body, latency_ms, weight_version=request.state.weight_version, metadata=request.state.trace_metadata)
             await self._persist(trace)
 
         sanitized = response_body
@@ -485,7 +489,7 @@ class ReverseProxy:
                 # Ingest accumulated token data
                 if chunks:
                     latency_ms = (time.perf_counter() - t0) * 1000
-                    trace = build_trace_record_from_chunks(session_id, request_body, chunks, latency_ms, weight_version=request.state.weight_version)
+                    trace = build_trace_record_from_chunks(session_id, request_body, chunks, latency_ms, weight_version=request.state.weight_version, metadata=request.state.trace_metadata)
                     prompt_ids = trace.prompt_token_ids or token_ids
                     completion_ids = trace.completion_token_ids
 
@@ -515,7 +519,7 @@ class ReverseProxy:
         originally_requested_logprobs: bool = False,
     ) -> StreamingResponse:
         if self.local_handler is not None:
-            return await self._handle_streaming_local(request_body, session_id, originally_requested_logprobs, request.state.weight_version)
+            return await self._handle_streaming_local(request_body, session_id, originally_requested_logprobs, request.state.weight_version, request.state.trace_metadata)
 
         worker = self.router.route(session_id)
         url = self._build_url(worker.api_url, request.url.path, str(request.url.query))
@@ -611,7 +615,7 @@ class ReverseProxy:
                 # finally block may run during GeneratorExit, where await
                 # on real async I/O (e.g. aiosqlite) is not reliable.
                 if session_id and chunks:
-                    trace = build_trace_record_from_chunks(session_id, request_body, chunks, latency_ms, weight_version=request.state.weight_version)
+                    trace = build_trace_record_from_chunks(session_id, request_body, chunks, latency_ms, weight_version=request.state.weight_version, metadata=request.state.trace_metadata)
                     task = asyncio.create_task(
                         self._safe_store(
                             trace.trace_id,
@@ -644,6 +648,7 @@ class ReverseProxy:
         session_id: str | None,
         originally_requested_logprobs: bool = False,
         weight_version: int | None = None,
+        trace_metadata: dict[str, Any] | None = None,
     ) -> StreamingResponse:
         """Handle streaming when using a local handler (fake-streaming)."""
         assert self.local_handler is not None
@@ -653,7 +658,7 @@ class ReverseProxy:
 
         # Persist trace from the full response
         if session_id and response_body:
-            trace = build_trace_record(session_id, request_body, response_body, latency_ms, weight_version=weight_version)
+            trace = build_trace_record(session_id, request_body, response_body, latency_ms, weight_version=weight_version, metadata=trace_metadata)
             await self._persist(trace)
 
         needs_strip_vllm = self.strip_vllm
@@ -798,6 +803,11 @@ class ReverseProxy:
         if query:
             url = f"{url}?{query}"
         return url
+
+    def _trace_metadata(self, request: Request) -> dict[str, Any] | None:
+        """The configured headers present on *request*, as ``{"request_headers": {name: value}}``."""
+        headers = {name: request.headers[name] for name in self.trace_headers if name in request.headers}
+        return {"request_headers": headers} if headers else None
 
     @staticmethod
     def _forward_headers(request: Request) -> dict[str, str]:

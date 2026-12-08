@@ -1,4 +1,5 @@
-"""CPU regressions for colon-containing task IDs and GRPO grouping (#829)."""
+"""CPU regressions for colon-containing task IDs and GRPO grouping (#829), and for GRPO over rollouts
+split into several trajectories by trace key."""
 
 import pytest
 
@@ -123,3 +124,38 @@ def test_grpo_advantages_are_centered_per_hierarchical_task(use_role_override):
 
     assert [episode.trajectories[0].steps[0].advantage for episode in episodes] == pytest.approx([-1.0, 1.0, -1.0, 1.0])
     assert metrics["advantage/solver/mean"] == pytest.approx(0.0)
+
+
+def _split_rollout(rollout_idx: int, rewards: list[float], *, split: bool = True) -> Episode:
+    """A rollout of task t whose same-named trajectories, one per reward, were split by trace key."""
+    keys = ["main", "explore", "main/compact/7"]
+    return Episode(
+        id=f"t:{rollout_idx}",
+        trajectories=[Trajectory(name="cli", steps=[Step()], reward=reward, metadata={"trace_key": keys[i]} if split else None) for i, reward in enumerate(rewards)],
+    )
+
+
+def _grpo_advantages(episodes: list[Episode]) -> list[float]:
+    groups, _ = transform_episodes_to_trajectory_groups(episodes, TransformConfig())
+    collect_reward_and_advantage_from_trajectory_groups(groups, AlgorithmConfig(norm_adv_by_std_in_grpo=False))
+    return [traj.steps[0].advantage for episode in episodes for traj in episode.trajectories]
+
+
+def test_grpo_counts_a_split_rollout_once():
+    """Rollout 0 (reward 1) split into three trajectories, rollout 1 (reward 0) whole: the baseline
+    is 0.5 over the two rollouts, not 0.75 over the four trajectories."""
+    episodes = [_split_rollout(0, [1.0, 1.0, 1.0]), _split_rollout(1, [0.0], split=False)]
+
+    assert _grpo_advantages(episodes) == pytest.approx([0.5, 0.5, 0.5, -0.5])
+
+
+def test_grpo_rejects_a_split_rollout_with_differing_rewards():
+    with pytest.raises(ValueError, match="must share its reward"):
+        _grpo_advantages([_split_rollout(0, [1.0, 0.5]), _split_rollout(1, [0.0])])
+
+
+def test_grpo_keeps_unsplit_trajectories_as_samples_of_their_own():
+    """Same-named trajectories without a trace key (e.g. two solver attempts) keep the per-trajectory baseline."""
+    episodes = [_split_rollout(0, [1.0, 1.0], split=False), _split_rollout(1, [0.0, 1.0], split=False)]
+
+    assert _grpo_advantages(episodes) == pytest.approx([0.25, 0.25, -0.75, 0.25])

@@ -168,6 +168,8 @@ class GatewayManager:
         # renderer_family must be set explicitly (e.g. "qwen3", "glm-5").
         self.cumulative_token_mode: bool = gw_cfg.get("cumulative_token_mode", False)
         self.renderer_family: str = gw_cfg.get("renderer_family", "auto")
+        # Request headers the gateway copies into each trace's metadata, e.g. a CLI agent's call context.
+        self.trace_headers: list[str] = list(gw_cfg.get("trace_headers", None) or [])
 
         self.mode = mode
 
@@ -361,6 +363,8 @@ class GatewayManager:
             cmd.append("--cumulative-token-mode")
             if self.renderer_family != "auto":
                 cmd.extend(["--renderer-family", self.renderer_family])
+        for name in self.trace_headers:
+            cmd.extend(["--trace-header", name])
 
         logger.info("Starting gateway subprocess: %s", " ".join(cmd))
         # Inherit parent's stdout/stderr so gateway logs are visible for debugging.
@@ -400,6 +404,7 @@ class GatewayManager:
             add_return_token_ids=self.add_return_token_ids,
             cumulative_token_mode=self.cumulative_token_mode,
             renderer_family=self.renderer_family,
+            trace_headers=self.trace_headers,
         )
         app = create_app(config=gw_config, local_handler=local_handler)
 
