@@ -51,6 +51,11 @@
       "function": "KimiCliHarness",
       "description": "Run Moonshot's kimi-cli inside the sandbox."
     },
+    "arktor": {
+      "module": "rllm.harnesses.arktor",
+      "function": "ArktorHarness",
+      "description": "Run the Arktor CLI headless inside the sandbox."
+    },
     "oracle": {
       "module": "rllm.harnesses.oracle",
       "function": "OracleHarness",

@@ -164,6 +164,8 @@ gateway:
                          # path, you must set this explicitly (e.g. qwen3, qwen3.5, qwen3.6, glm-5, 
                          # deepseek-v3, gpt-oss). Check supported model families in MODEL_RENDERER_MAP of 
                          # https://github.com/PrimeIntellect-ai/renderers/blob/main/renderers/base.py
+  trace_headers: []   # Request headers copied into each trace's metadata["request_headers"], e.g. a CLI
+                      # agent's call context, which its harness's trace_key reads to split trajectories.
 
 # Async Training Configuration
 async_training:

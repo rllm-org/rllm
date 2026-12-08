@@ -126,3 +126,5 @@ class GatewayConfig(BaseModel):
     # renderers family for the cumulative-mode bridge. Check supported model families
     # in MODEL_RENDERER_MAP of https://github.com/PrimeIntellect-ai/renderers/blob/main/renderers/base.py
     renderer_family: str = "auto"
+    # Request headers to copy into each trace's metadata["request_headers"], keyed by lowercase name
+    trace_headers: list[str] = Field(default_factory=list)

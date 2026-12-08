@@ -4,6 +4,7 @@ Uses httpx.AsyncClient as a test client against the app, with a real
 mock vLLM backend server for proxy tests.
 """
 
+import argparse
 import json
 
 import httpx
@@ -12,6 +13,7 @@ import pytest_asyncio
 from rllm_model_gateway import GatewayConfig, create_app
 from rllm_model_gateway.models import WorkerConfig, WorkerInfo, _split_worker_url
 from rllm_model_gateway.proxy import ReverseProxy
+from rllm_model_gateway.server import _load_config
 
 from tests.helpers.mock_vllm import MockVLLMServer
 
@@ -645,6 +647,58 @@ class TestTraceCapture:
             )
             traces = (await client.get("/sessions/no-wv/traces")).json()
             assert traces[0]["weight_version"] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_trace_keeps_configured_request_headers(self, mock_vllm: MockVLLMServer, stream: bool):
+        config = GatewayConfig(
+            store_worker="memory",
+            workers=[{"url": f"{mock_vllm.url}/v1", "worker_id": "w0"}],
+            health_check_interval=999,
+            sync_traces=True,
+            trace_headers=["X-Agent-Context", "X-Absent"],
+        )
+        app = create_app(config)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            resp = await client.post(
+                "/sessions/headers/v1/chat/completions",
+                json={"model": "mock-model", "messages": [{"role": "user", "content": "hi"}], "stream": stream},
+                headers={"X-Agent-Context": '{"agent": "main"}', "X-Other": "dropped"},
+            )
+            assert resp.status_code == 200
+            traces = (await client.get("/sessions/headers/traces")).json()
+            assert traces[0]["metadata"] == {"request_headers": {"x-agent-context": '{"agent": "main"}'}}
+
+    @pytest.mark.asyncio
+    async def test_trace_metadata_empty_without_trace_headers(self, mock_vllm: MockVLLMServer):
+        config = GatewayConfig(
+            store_worker="memory",
+            workers=[{"url": f"{mock_vllm.url}/v1", "worker_id": "w0"}],
+            health_check_interval=999,
+            sync_traces=True,
+        )
+        app = create_app(config)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            await client.post(
+                "/sessions/no-headers/v1/chat/completions",
+                json={"model": "mock-model", "messages": [{"role": "user", "content": "hi"}]},
+                headers={"X-Agent-Context": "main"},
+            )
+            traces = (await client.get("/sessions/no-headers/traces")).json()
+            assert traces[0]["metadata"] == {}
+
+
+def test_load_config_reads_repeated_trace_header():
+    config = _load_config(argparse.Namespace(trace_header=["X-Agent-Context", "X-Run"]))
+    assert config.trace_headers == ["X-Agent-Context", "X-Run"]
 
 
 # ------------------------------------------------------------------
