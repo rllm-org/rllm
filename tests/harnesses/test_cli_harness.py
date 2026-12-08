@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 import pytest
 
 from rllm.harnesses.aider import AiderHarness
+from rllm.harnesses.arktor import ArktorHarness
 from rllm.harnesses.claude_code import ClaudeCodeHarness
 from rllm.harnesses.codex import CodexHarness
 from rllm.harnesses.kimi_cli import KimiCliHarness
@@ -27,6 +28,7 @@ from rllm.types import AgentConfig, Task
 
 ALL_HARNESSES = [
     AiderHarness,
+    ArktorHarness,
     ClaudeCodeHarness,
     CodexHarness,
     KimiCliHarness,
@@ -579,3 +581,71 @@ def test_gateway_api_key_resolution(monkeypatch, metadata: dict, env_value: str 
     config = AgentConfig(base_url="http://gw/v1", model="gpt-4o", session_uid="eval-0", metadata=metadata)
 
     assert BaseCliHarness.gateway_api_key(config, "OPENAI_API_KEY") == expected
+
+
+# ---------------------------------------------------------------------------
+# ArktorHarness — env-routed model, arktor.yaml, per-call context header
+# ---------------------------------------------------------------------------
+
+
+def test_arktor_install_pins_version_and_prefetches_tiktoken():
+    """The agent may run without internet; tiktoken's encodings must be cached at install."""
+    script = ArktorHarness(version="0.6.1").install_script()
+    assert "uv tool install --python 3.12 'arktor[cli,app]==0.6.1'" in script
+    assert "TIKTOKEN_CACHE_DIR=/opt/arktor/tiktoken" in script
+
+
+def test_arktor_build_env_routes_model_and_sends_request_context():
+    env = ArktorHarness().build_env(_make_task(), _make_config(model="openai/qwen3-coder"))
+    assert env["ARKTOR_LLM_PROVIDER"] == "openai"
+    assert env["ARKTOR_LLM_BASE_URL"] == "http://gw:8000/sessions/eval-0/v1"
+    assert env["ARKTOR_LLM_MODEL"] == "qwen3-coder"
+    assert env["ARKTOR_LLM_API_KEY"]
+    assert env["ARKTOR_LLM_SEND_REQUEST_CONTEXT"] == "true"
+    assert env["ARKTOR_CONFIG"] == "/tmp/arktor/arktor.yaml"
+    assert env["TIKTOKEN_CACHE_DIR"] == "/opt/arktor/tiktoken"
+
+
+def test_arktor_writes_its_config_where_arktor_config_points():
+    h = ArktorHarness(arktor_config={"memory": {"max_tokens": 262144, "compression": {"threshold": 0.5625}}})
+    sandbox = FakeSandbox()
+    env = h.build_env(_make_task(), _make_config())
+
+    h.write_configs(sandbox, _make_task(), _make_config(), env)
+
+    written = sandbox.calls[-1].command
+    assert "cat > /tmp/arktor/arktor.yaml" in written
+    assert '"max_tokens": 262144' in written and '"threshold": 0.5625' in written
+
+
+@pytest.mark.parametrize("max_steps, flag", [(None, None), (200, "--max-steps 200")])
+def test_arktor_invocation_runs_headless(max_steps, flag):
+    cmd = ArktorHarness(max_steps=max_steps).build_invocation("fix the bug", _make_task(), _make_config())
+    assert "arktor -p 'fix the bug' --output-format json " in cmd
+    assert ("--max-steps" in cmd) is (flag is not None)
+    if flag:
+        assert flag in cmd
+    assert "</dev/null" in cmd
+    assert cmd.endswith("tee /tmp/arktor/stdout.log")
+
+
+def _arktor_trace(header: str | None):
+    from rllm_model_gateway.models import TraceRecord
+
+    metadata = {"request_headers": {"x-arktor-context": header}} if header is not None else {}
+    return TraceRecord(trace_id="t", session_id="s", model="m", messages=[], response_message={}, metadata=metadata)
+
+
+@pytest.mark.parametrize(
+    "header, key",
+    [
+        ('{"agent":{"name":"main","parent":null,"type":"main"},"call":{"seq":3,"kind":"agent","llm":"main"}}', "main"),
+        ('{"agent":{"name":"main.sub.explore.1","parent":"main","type":"explore"},"call":{"seq":1,"kind":"agent","llm":"main"}}', "main.sub.explore.1"),
+        ('{"agent":{"name":"main","parent":null,"type":"main"},"call":{"seq":9,"kind":"compact","llm":"main"}}', "main/compact/9"),
+        (None, None),
+        ("not json", None),
+        ('{"agent":{}}', None),
+    ],
+)
+def test_arktor_trace_key_splits_agents_and_compactions(header, key):
+    assert ArktorHarness().trace_key(_arktor_trace(header)) == key
