@@ -150,6 +150,7 @@ Settings for rejection sampling to improve training data quality.
 | `multiplier` | `int` | `1` | Multiplier for number of rollouts to generate |
 | `min_partial_solve_tasks` | `int` | `1` | Minimum number of tasks that must be partially solved |
 | `min_trajs_per_group` | `int` | `2` | Minimum number of trajectories per group to keep |
+| `filter_uniform_groups` | `bool` | `false` | Drop groups whose trajectory rewards are all equal (no gradient under a mean baseline), in sync and async training. `batch/solve_*` still count their tasks; `batch/groups_dropped_uniform` counts the drops |
 
 ### SDK configuration
 
