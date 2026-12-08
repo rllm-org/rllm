@@ -175,8 +175,14 @@ def sync_config(config: DictConfig, hydra_overrides: list[str] | None = None) ->
                 sync_shared_keys(config, [(f"actor_rollout_ref.actor.optim.{key}", "rllm.algorithm.lr_schedule")], explicit=explicit, on_native_override=warn_verl_override)
                 return
 
+    def sync_loss_agg_mode() -> None:
+        """Map rLLM's rollout-mean onto verl's seq-mean-token-sum; the backend scales advantages per rollout."""
+        if OmegaConf.select(config, "rllm.algorithm.loss_agg_mode") == "rollout-mean":
+            OmegaConf.update(config, "actor_rollout_ref.actor.loss_agg_mode", "seq-mean-token-sum", merge=False)
+
     sync_shared_keys(config, _SHARED_KEYS, explicit=explicit, on_native_override=warn_verl_override)
 
+    sync_loss_agg_mode()
     sync_lr_schedule()
     sync_total_training_steps()
 
