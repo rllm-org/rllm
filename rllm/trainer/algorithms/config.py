@@ -272,7 +272,7 @@ class AlgorithmConfig:
     """
 
     use_rllm: bool | None = None  # Deprecated
-    estimator: rLLMAdvantageEstimator = rLLMAdvantageEstimator.GRPO
+    estimator: rLLMAdvantageEstimator | str = rLLMAdvantageEstimator.GRPO
     estimator_map: dict[str, rLLMAdvantageEstimator | str | tuple] = field(default_factory=dict)
     # Per-role policy loss overrides (populated from tuples in estimator_map during __post_init__)
     loss_fn_map: dict[str, str] = field(default_factory=dict)
@@ -321,8 +321,11 @@ class AlgorithmConfig:
             bypass_mode=rc_section.get("bypass_mode", None),
             tis_cap=rc_section.get("tis_cap", 2.0),
         )
+        estimator_name = algorithm_config.adv_estimator
+        estimator = rLLMAdvantageEstimator(estimator_name)
+        # Keep the original registry key when the enum falls back to OTHER.
         return cls(
-            estimator=rLLMAdvantageEstimator(algorithm_config.adv_estimator),
+            estimator=estimator_name if isinstance(estimator_name, str) and estimator_name != estimator.value else estimator,
             estimator_map=estimator_map or {},
             stepwise_advantage_mode=stepwise_advantage_mode,
             norm_adv_by_std_in_grpo=algorithm_config.get("norm_adv_by_std_in_grpo", True),
