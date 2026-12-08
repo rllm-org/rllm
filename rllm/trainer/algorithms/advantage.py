@@ -204,7 +204,9 @@ def collect_reward_and_advantage_from_trajectory_groups(
         else:
             # RL mode: compute advantages from trajectory rewards.
             if collect_advantage and has_precomputed_advantage:
-                logger.warning(f"[group={group_role}] Steps have pre-computed advantages but use_precomputed_advantage is False. Overwriting with {algorithm_config.estimator.value}.")
+                estimator = algorithm_config.estimator_map.get(group_role, algorithm_config.estimator)
+                estimator_name = estimator.value if isinstance(estimator, rLLMAdvantageEstimator) else estimator
+                logger.warning(f"[group={group_role}] Steps have pre-computed advantages but use_precomputed_advantage is False. Overwriting with {estimator_name}.")
 
             assert all(traj.reward is not None for traj in group.trajectories), "Trajectory reward cannot be None in broadcast mode"
             traj_rewards = np.array([traj.reward for traj in group.trajectories])
