@@ -1,6 +1,6 @@
 ---
 title: Sandboxes
-description: Run agent harnesses inside Docker, Daytona, Modal, or local environments — with snapshot acceleration and warm-pool scheduling
+description: Run agent harnesses inside Docker, Daytona, Floo, Modal, or local environments — with snapshot acceleration and warm-pool scheduling
 ---
 
 A *sandbox* is the isolated environment a harness runs inside. Every sandboxed task (SWE-bench, Terminal-Bench, rllm-swesmith, …) is graded by spawning an agent in a fresh sandbox, running the verifier inside it, and tearing it down. rLLM abstracts the backend so the same `--agent` runs on Docker locally and on Modal at training-scale.
@@ -12,6 +12,7 @@ A *sandbox* is the isolated environment a harness runs inside. Every sandboxed t
 | `docker` | local Docker daemon | development; small eval runs; you have a GPU box with Docker |
 | `local` | host process (no isolation) | smoke tests; environments that don't need isolation |
 | `daytona` | Daytona cloud | hosted execution without managing a Docker host |
+| `floo` | Floo cloud | hosted execution on Floo sandboxes; files live in a workspace, a micro-VM attaches only while a command runs |
 | `modal` | Modal cloud | training-scale eval and rollouts (best concurrency, snapshot support, pay-per-use) |
 
 Pick one with `--sandbox-backend`, or let the dataset declare its preferred backend in `dataset.toml`:
@@ -22,6 +23,25 @@ default_sandbox = "modal"
 ```
 
 The flag wins over the dataset declaration; the dataset declaration wins over the harness class default. If neither is set, you'll be prompted.
+
+## Floo
+
+The `floo` backend runs each sandbox on [Floo](https://getfloo.com), an agent platform that also hosts production web apps with managed Postgres, auth, scheduled jobs, and storage. A Floo sandbox keeps its files in a workspace, so file operations need no machine; a micro-VM attaches while a command runs and lets go once the sandbox goes idle.
+
+Install the SDK and set your Floo API key:
+
+```bash
+pip install floo-sandbox
+export FLOO_KEY=<your Floo API key>
+```
+
+Then select the backend the same way as any other:
+
+```bash
+rllm eval terminal-bench-2 --sandbox-backend floo
+```
+
+Floo sandboxes take the cold path: the backend does not build snapshots, so `rllm snapshot` skips it, like `docker` and `local`. The default sandbox lifetime is 30 minutes; pass `timeout` (seconds) to the backend to change it.
 
 ## When you need a sandbox
 
