@@ -304,6 +304,21 @@ PROVIDER_REGISTRY: list[ProviderInfo] = [
         ],
         base_url="https://api.orcarouter.ai/v1",
     ),
+    # --- Nodecode - OpenAI-compatible zero-data-retention security & coding API ---
+    ProviderInfo(
+        id="nodecode",
+        label="Nodecode",
+        # Route through LiteLLM's OpenAI-compatible adapter pinned to
+        # Nodecode's api_base (same pattern as Tinker and OrcaRouter).
+        # Docs: https://nodecode.ai/docs/cyber
+        litellm_prefix="openai",
+        env_key="NODECODE_API_KEY",
+        default_model="nodecode-cyber-v1",
+        models=[
+            "nodecode-cyber-v1",
+        ],
+        base_url="https://api.nodecode.ai/v1",
+    ),
     # --- Custom endpoint (last) ---
     ProviderInfo(
         id="custom",
