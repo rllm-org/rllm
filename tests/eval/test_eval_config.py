@@ -283,3 +283,39 @@ class TestConstants:
         """OrcaRouter should have an entry in DEFAULT_MODELS."""
         assert "orcarouter" in DEFAULT_MODELS
         assert DEFAULT_MODELS["orcarouter"] == "openai/gpt-5.5"
+
+    def test_nodecode_provider_info(self):
+        """Nodecode provider should have correct metadata."""
+        info = get_provider_info("nodecode")
+        assert info is not None
+        assert info.label == "Nodecode"
+        assert info.litellm_prefix == "openai"
+        assert info.env_key == "NODECODE_API_KEY"
+
+    def test_nodecode_base_url(self):
+        """Nodecode routes through the OpenAI adapter pinned to its api_base."""
+        info = get_provider_info("nodecode")
+        assert info is not None
+        assert info.base_url == "https://api.nodecode.ai/v1"
+
+    def test_nodecode_default_model(self):
+        """Nodecode default model should be nodecode-cyber-v1."""
+        info = get_provider_info("nodecode")
+        assert info is not None
+        assert info.default_model == "nodecode-cyber-v1"
+        assert "nodecode-cyber-v1" in info.models
+
+    def test_nodecode_config_validates(self):
+        """A complete Nodecode config should pass validation."""
+        config = RllmConfig(
+            provider="nodecode",
+            api_keys={"nodecode": "sk-nc-test"},
+            model="nodecode-cyber-v1",
+        )
+        assert config.is_configured()
+        assert config.validate() == []
+
+    def test_nodecode_in_default_models(self):
+        """Nodecode should have an entry in DEFAULT_MODELS."""
+        assert "nodecode" in DEFAULT_MODELS
+        assert DEFAULT_MODELS["nodecode"] == "nodecode-cyber-v1"
