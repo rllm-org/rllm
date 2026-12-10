@@ -347,6 +347,62 @@ class Solution:
         output = reward(task_info, model_response)
         assert output.is_correct
 
+    @pytest.mark.parametrize(
+        "solution_code, inputs, expected_output, should_pass",
+        [
+            # sys.stdin.buffer.read()
+            (
+                "import sys\ndata = sys.stdin.buffer.read().split()\nprint(int(data[0]) + int(data[1]))\n",
+                "2 3\n",
+                "5\n",
+                True,
+            ),
+            # Consecutive sys.stdin.buffer.readline() calls must advance the cursor
+            (
+                "import sys\na = int(sys.stdin.buffer.readline())\nb = int(sys.stdin.buffer.readline())\nprint(a * b)\n",
+                "6\n7\n",
+                "42\n",
+                True,
+            ),
+            # sys.stdin.buffer.readlines()
+            (
+                "import sys\nlines = sys.stdin.buffer.readlines()\nprint(sum(int(line.strip()) for line in lines))\n",
+                "10\n20\n30\n",
+                "60\n",
+                True,
+            ),
+            # Direct iteration over sys.stdin
+            (
+                "import sys\nvals = [int(tok) for line in sys.stdin for tok in line.split()]\nprint(sum(vals))\n",
+                "1 2\n3 4\n",
+                "10\n",
+                True,
+            ),
+            # sys.stdin.readlines() preserves exact line count without a trailing empty element
+            (
+                "import sys\nlines = sys.stdin.readlines()\nprint(len(lines))\n",
+                "1\n2\n",
+                "2\n",
+                True,
+            ),
+            # Negative control: wrong answer via sys.stdin.buffer.read() must still fail
+            (
+                "import sys\ndata = sys.stdin.buffer.read().split()\nprint(int(data[0]) - int(data[1]))\n",
+                "2 3\n",
+                "5\n",
+                False,
+            ),
+        ],
+    )
+    def test_reward_livecodebench_stdin_buffer_and_iteration(self, solution_code, inputs, expected_output, should_pass):
+        """Regression tests for binary stdin (.buffer), iteration, and readlines() (#1003)."""
+        model_response = f"```python\n{solution_code}```"
+        metadata = [{"input": inputs, "output": expected_output, "testtype": "stdin"}]
+        reward = RewardCodeFn(RewardConfig())
+        task_info = {"problem": "", "problem_type": RewardType.CODE, "data_source": "livecodebench", "ground_truth": metadata}
+        output = reward(task_info, model_response)
+        assert output.is_correct is should_pass
+
     @pytest.mark.skip(reason="LeetCode tests may have execution environment dependencies")
     def test_reward_leetcode(self):
         """
