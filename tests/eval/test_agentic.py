@@ -9,7 +9,9 @@ legacy dict-call form used by these tests.
 from __future__ import annotations
 
 import json
+from unittest.mock import patch
 
+from rllm.data.transforms import multichallenge_transform
 from rllm.eval.evaluator_loader import load_evaluator
 from rllm.eval.reward_fns.bfcl import _compare_function_calls
 from rllm.types import Episode, Evaluator
@@ -111,6 +113,20 @@ class TestCompareFunctionCalls:
 
 
 class TestLLMJudgeEvaluator:
+    def test_multichallenge_uses_pass_criteria(self):
+        evaluator = load_evaluator("llm_judge_reward_fn")
+        task = multichallenge_transform({"TARGET_QUESTION": "Which city?", "PASS_CRITERIA": "Must name Paris."})
+        task["judge_base_url"] = "http://localhost"
+        ep = Episode(artifacts={"answer": "London"})
+        with patch("openai.OpenAI", create=True) as client:
+            create = client.return_value.chat.completions.create
+            create.return_value.choices[0].message.content = '{"score": 0, "reasoning": "Wrong city."}'
+            result = evaluator.evaluate(task, ep)
+
+        assert result.reward == 0.0
+        assert result.is_correct is False
+        assert "Must name Paris." in create.call_args.kwargs["messages"][-1]["content"]
+
     def test_no_rubric_fallback(self):
         evaluator = load_evaluator("llm_judge_reward_fn")
         task = {"question": "Hello"}
