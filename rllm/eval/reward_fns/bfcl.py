@@ -58,6 +58,16 @@ def _parse_function_call(call_str: str) -> list[dict]:
     return []
 
 
+def _call_signature(call: dict) -> tuple[str, object]:
+    arguments = call.get("arguments", {})
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            arguments = {}
+    return call.get("name", ""), _normalize_arg_value(arguments)
+
+
 def _compare_function_calls(model_calls: list[dict], ground_truth_calls: list) -> tuple[bool, dict]:
     if not ground_truth_calls:
         return True, {"reason": "no_ground_truth"}
@@ -81,37 +91,21 @@ def _compare_function_calls(model_calls: list[dict], ground_truth_calls: list) -
     if not gt_calls:
         return False, {"reason": "could_not_parse_ground_truth"}
 
-    matched = 0
-    total = len(gt_calls)
-    for gt_call in gt_calls:
-        gt_name = gt_call.get("name", "")
-        gt_args = gt_call.get("arguments", {})
-        if isinstance(gt_args, str):
-            try:
-                gt_args = json.loads(gt_args)
-            except (json.JSONDecodeError, ValueError):
-                gt_args = {}
+    expected = [_call_signature(call) for call in gt_calls]
+    unmatched = [_call_signature(call) for call in model_calls]
+    # Match specific arguments before expectations that accept any argument.
+    expected.sort(key=lambda call: not call[1])
+    for name, arguments in expected:
+        for index, (actual_name, actual_arguments) in enumerate(unmatched):
+            if actual_name == name and (not arguments or actual_arguments == arguments):
+                unmatched.pop(index)
+                break
 
-        for model_call in model_calls:
-            model_name = model_call.get("name", "")
-            model_args = model_call.get("arguments", {})
-            if isinstance(model_args, str):
-                try:
-                    model_args = json.loads(model_args)
-                except (json.JSONDecodeError, ValueError):
-                    model_args = {}
-
-            if model_name == gt_name:
-                if _normalize_arg_value(model_args) == _normalize_arg_value(gt_args):
-                    matched += 1
-                    break
-                elif not gt_args:
-                    matched += 1
-                    break
-
-    is_correct = matched == total
+    matched = len(model_calls) - len(unmatched)
+    total = len(expected)
+    is_correct = matched == total and not unmatched
     return is_correct, {
         "matched": matched,
         "total": total,
-        "accuracy": matched / total if total > 0 else 0.0,
+        "accuracy": matched / max(total, len(model_calls)),
     }
