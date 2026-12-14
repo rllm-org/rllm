@@ -21,6 +21,7 @@ class ProcessedStepData:
     advantage: float | list[float] | None = None
     logprobs: list[float] | None = None  # Per-token rollout log probs for importance sampling
     routing_matrices: torch.Tensor | None = None  # (response_len, num_layers, topk) int tensor for R3 router replay
+    is_truncated: bool = False  # True if any step in this row stopped on the generation length limit (finish_reason == "length")
 
 
 @dataclass
@@ -70,6 +71,9 @@ class AccumulatedData:
     # Each entry is shape (response_len, num_layers, topk).
     routing_matrices: list[torch.Tensor] = field(default_factory=list)
 
+    # Per-row truncation flag (parallel to tensor lists): True if any step in the row hit the generation length limit
+    is_truncated: list[bool] = field(default_factory=list)
+
     def add_step(
         self,
         step_data: ProcessedStepData,
@@ -98,6 +102,7 @@ class AccumulatedData:
         self.is_last_step.append(is_last)
         self.multi_modal_inputs.append(step_data.multi_modal_inputs)
         self.group_roles.append(group_role)
+        self.is_truncated.append(step_data.is_truncated)
 
         if step_data.logprobs is not None and len(step_data.logprobs) > 0:
             self.rollout_logprobs.append(torch.tensor(step_data.logprobs, dtype=torch.float32))

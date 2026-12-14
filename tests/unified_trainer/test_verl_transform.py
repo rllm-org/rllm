@@ -14,7 +14,7 @@ from rllm.agents.agent import Episode, Step, Trajectory
 from rllm.engine.rollout import ModelOutput
 from rllm.trainer.algorithms.config import CompactFilteringConfig, TransformConfig
 from rllm.trainer.algorithms.transform import transform_episodes_to_trajectory_groups
-from rllm.trainer.verl.transform import transform_episodes_to_dataproto
+from rllm.trainer.verl.transform import mask_truncated_samples, transform_episodes_to_dataproto
 from rllm.workflows.workflow import TerminationReason
 
 
@@ -32,12 +32,14 @@ def _make_episode(
     logprobs: list[float] | None = None,
     reward: float = 1.0,
     episode_id: str = "task_0:0",
+    finish_reason: str | None = None,
 ) -> Episode:
     """Create a single-step episode with optional logprobs."""
     model_output = ModelOutput(
         prompt_ids=prompt_ids,
         completion_ids=completion_ids,
         logprobs=logprobs,
+        finish_reason=finish_reason,
     )
     step = Step(
         prompt_ids=prompt_ids,
@@ -208,3 +210,58 @@ class TestRolloutLogProbsPropagation:
         # All standard fields should still be present
         for key in ["input_ids", "attention_mask", "position_ids", "prompts", "responses", "response_mask", "traj_rewards", "step_rewards"]:
             assert key in batch.batch, f"Standard field '{key}' should be present"
+
+
+class TestMaskTruncatedSamples:
+    """``rllm.mask_truncated_samples`` must exclude rows whose generation hit the length limit.
+
+    The verl backend sizes the response buffer to max_prompt_length + max_response_length so
+    merged multi-turn rows fit. A single-turn response cut at the per-turn cap therefore never
+    reaches the last column, so truncation has to come from the rollout, not the padding.
+    """
+
+    MAX_PROMPT, PER_TURN_CAP = 4, 3
+
+    def _batch(self, episodes):
+        # Same lengths the verl backend passes: response buffer = prompt + per-turn cap.
+        return transform_episodes_to_dataproto(episodes, _make_mock_rollout_engine(), self.MAX_PROMPT, self.MAX_PROMPT + self.PER_TURN_CAP)
+
+    def test_truncated_single_turn_row_is_masked(self):
+        episodes = [
+            _make_episode([1, 2, 3], [4, 5, 6], finish_reason="length", episode_id="task_0:0"),  # hit the cap
+            _make_episode([1, 2, 3], [4, 5, 9], finish_reason="stop", episode_id="task_0:1"),  # same length, ended on EOS
+        ]
+        batch = self._batch(episodes)
+
+        assert batch.non_tensor_batch["is_truncated"].tolist() == [True, False]
+        assert mask_truncated_samples(batch) == 1
+        assert batch.batch["response_mask"][0].sum().item() == 0
+        assert batch.batch["response_mask"][1][:3].tolist() == [1, 1, 1]
+        # The batch keeps its size: rows are masked, not dropped (it may already be padded to the DP world size).
+        assert len(batch) == 2
+
+    def test_truncated_last_turn_masks_merged_row(self):
+        mo1 = ModelOutput(prompt_ids=[1, 2], completion_ids=[3, 4], finish_reason="stop")
+        mo2 = ModelOutput(prompt_ids=[1, 2, 3, 4, 5], completion_ids=[6, 7], finish_reason="length")
+        trajectory = Trajectory(steps=[Step(model_output=mo1), Step(model_output=mo2)], reward=1.0)
+        batch = transform_episodes_to_dataproto([Episode(id="task_0:0", trajectories=[trajectory])], _make_mock_rollout_engine(), 8, 8)
+
+        assert batch.non_tensor_batch["is_truncated"].tolist() == [True]
+        assert mask_truncated_samples(batch) == 1
+        assert batch.batch["response_mask"].sum().item() == 0
+
+    def test_merged_response_cut_by_buffer_is_truncated(self):
+        mo1 = ModelOutput(prompt_ids=[1, 2], completion_ids=[3, 4, 5], finish_reason="stop")
+        mo2 = ModelOutput(prompt_ids=[1, 2, 3, 4, 5, 6], completion_ids=[7, 8, 9], finish_reason="stop")
+        trajectory = Trajectory(steps=[Step(model_output=mo1), Step(model_output=mo2)], reward=1.0)
+        # Merged response [3, 4, 5, 6, 7, 8, 9] (7 tokens) does not fit a 6-token response buffer.
+        batch = transform_episodes_to_dataproto([Episode(id="task_0:0", trajectories=[trajectory])], _make_mock_rollout_engine(), 4, 6)
+
+        assert batch.non_tensor_batch["is_truncated"].tolist() == [True]
+
+    def test_untruncated_batch_is_unchanged(self):
+        batch = self._batch([_make_episode([1, 2, 3], [4, 5], finish_reason="stop")])
+        before = batch.batch["response_mask"].clone()
+
+        assert mask_truncated_samples(batch) == 0
+        assert torch.equal(batch.batch["response_mask"], before)

@@ -39,6 +39,7 @@ from rllm.trainer.algorithms import (
 from rllm.trainer.backend_protocol import BackendProtocol
 from rllm.trainer.verl import transform_episodes_to_dataproto, transform_trajectory_groups_to_dataproto, update_dataproto_with_advantages
 from rllm.trainer.verl.metrics import calculate_debug_metrics_compat
+from rllm.trainer.verl.transform import mask_truncated_samples
 from rllm.trainer.verl.utils import (
     balance_batch,
     build_wg_kwargs,
@@ -703,10 +704,12 @@ class VerlBackend(BackendProtocol[Iterable, DataProto]):
                 ref_log_prob = DataProto.from_tensordict(tu.get_tensordict({"ref_log_prob": ref_lp.float()}))
                 batch = batch.union(ref_log_prob)
 
-        # Mask truncated samples if configured
+        # Mask truncated samples if configured. The response buffer is sized to the full
+        # context (max_prompt_length + max_response_length) so merged multi-turn rows fit,
+        # which means a response cut at the per-turn cap does not reach the last column;
+        # use the per-row ``is_truncated`` flag from the transform instead.
         if self.config.rllm.get("mask_truncated_samples", False):
-            mask = batch.batch["attention_mask"][:, -1] == 1
-            batch = batch[~mask]
+            metrics["batch/num_truncated_masked"] = mask_truncated_samples(batch)
 
         trainer_state.backend_batch = batch
 
