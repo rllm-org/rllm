@@ -9,6 +9,9 @@ legacy dict-call form used by these tests.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
+
+import pytest
 
 from rllm.eval.evaluator_loader import load_evaluator
 from rllm.eval.reward_fns.bfcl import _compare_function_calls
@@ -145,3 +148,30 @@ class TestLLMJudgeEvaluator:
         result = evaluator.evaluate(task, ep)
         # Falls back since no judge available
         assert result.metadata.get("reason") == "judge_unavailable_fallback"
+
+
+class TestLLMEqualityEvaluator:
+    @pytest.mark.parametrize(
+        ("verdict", "expected_reward", "method"),
+        [
+            ({"equivalent": False}, 0.0, "llm_judge"),
+            ({"equivalent": True}, 1.0, "llm_judge"),
+            ({"equivalent": "false"}, 0.0, "llm_judge"),
+            ({"equivalent": "true"}, 1.0, "llm_judge"),
+            ({"equivalent": "uncertain"}, 0.0, "f1_fallback"),
+            ({}, 0.0, "f1_fallback"),
+        ],
+    )
+    def test_judge_verdict_is_not_interpreted_by_truthiness(self, monkeypatch, verdict, expected_reward, method):
+        def judge_response(**kwargs):
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(verdict)))])
+
+        judge = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=judge_response)))
+        monkeypatch.setattr("openai.OpenAI", lambda **kwargs: judge)
+        evaluator = load_evaluator("llm_equality_reward_fn")
+        task = {"ground_truth": "Paris", "judge_base_url": "http://localhost:8000/v1"}
+
+        result = evaluator.evaluate(task, Episode(artifacts={"answer": "Tokyo"}))
+
+        assert result.reward == expected_reward
+        assert result.metadata["method"] == method
