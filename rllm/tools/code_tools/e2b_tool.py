@@ -16,7 +16,7 @@ class E2BPythonInterpreter(CodeTool):
 
     def __init__(self, n_sandboxes=1, api_key=E2B_API_KEY):
         if Sandbox is None:
-            raise ImportError("e2b_code_interpreter is not installed. Please install it with `pip install e2b-code-interpreter`.")
+            raise ImportError("e2b_code_interpreter is not installed. Please install it with `pip install 'e2b-code-interpreter>=2.4.1'`.")
         assert n_sandboxes > 0, "Number of sandboxes must be greater than 0"
         self.n_sandboxes = n_sandboxes
         self.api_key = api_key
@@ -28,7 +28,7 @@ class E2BPythonInterpreter(CodeTool):
         self.sandboxes = []
         self.cur_sandbox_idx = 0
         for _ in range(self.n_sandboxes):
-            sandbox = Sandbox(api_key=self.api_key, timeout=3600)
+            sandbox = Sandbox.create(api_key=self.api_key, timeout=3600)
             self.sandboxes.append(sandbox)
 
     def _kill_sandbox(self):
@@ -44,7 +44,7 @@ class E2BPythonInterpreter(CodeTool):
         """Restart a sandbox and return a new one."""
         previous_sandbox = self.sandboxes[id]
         previous_sandbox.kill()
-        sandbox = Sandbox(api_key=self.api_key, timeout=3600)
+        sandbox = Sandbox.create(api_key=self.api_key, timeout=3600)
         self.sandboxes[id] = sandbox
         return sandbox
 
@@ -89,9 +89,8 @@ class E2BPythonInterpreter(CodeTool):
             assert len(execution.results) == 1, "Only one result is supported"
             result = execution.results[0].text
 
-        if execution.logs:
-            assert len(execution.logs.stdout) == 1, "Only one stdout is supported"
-            stdout = execution.logs.stdout[0]
+        if execution.logs and execution.logs.stdout:
+            stdout = "".join(execution.logs.stdout)
 
         if execution.error:
             stderr = f"{execution.error.traceback}"
