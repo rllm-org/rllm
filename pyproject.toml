@@ -138,6 +138,10 @@ harbor = [
     "harbor==0.3.0 ; python_version >= '3.12'",
 ]
 
+blinkvm = [
+    "blinkvm>=1.0.4",
+]
+
 [tool.uv.sources]
 rllm-model-gateway = { path = "./rllm-model-gateway", editable = true }
 
