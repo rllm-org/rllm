@@ -201,8 +201,9 @@ class RejectionSamplingConfig:
     # For "episode" mode (verl compatibility): minimum number of tasks with partial solves before proceeding
     min_partial_solve_tasks: int = 1
 
-    # Filter out episode groups where all rollouts have the same is_correct (no gradient signal).
-    # Applied at the accumulator level in async training, before groups enter the buffer.
+    # Drop trajectory groups whose rewards are all equal (no gradient signal under a mean baseline).
+    # Applied by the rejection-sampling step in sync training, and at the accumulator level in async
+    # training, before groups enter the buffer.
     filter_uniform_groups: bool = False
 
     @classmethod

@@ -7,6 +7,8 @@ tracking episode-level correctness metrics while filtering based on reward varia
 
 from dataclasses import dataclass, field
 
+import numpy as np
+
 from rllm.trainer.algorithms.config import RejectionSamplingConfig
 from rllm.types import Episode, TrajectoryGroup
 
@@ -24,6 +26,7 @@ class RejectionSamplingMetrics:
     groups_before_filter: int = 0
     groups_after_filter: int = 0
     groups_dropped_insufficient_trajs: int = 0
+    groups_dropped_uniform: int = 0
 
     def reset(self):
         """Reset all metrics to zero."""
@@ -33,6 +36,7 @@ class RejectionSamplingMetrics:
         self.groups_before_filter = 0
         self.groups_after_filter = 0
         self.groups_dropped_insufficient_trajs = 0
+        self.groups_dropped_uniform = 0
 
     def to_dict(self, prefix: str = "batch/") -> dict:
         """Convert metrics to a dictionary for logging."""
@@ -46,6 +50,7 @@ class RejectionSamplingMetrics:
             f"{prefix}groups_before_filter": self.groups_before_filter,
             f"{prefix}groups_after_filter": self.groups_after_filter,
             f"{prefix}groups_dropped_insufficient_trajs": self.groups_dropped_insufficient_trajs,
+            f"{prefix}groups_dropped_uniform": self.groups_dropped_uniform,
         }
 
 
@@ -135,6 +140,29 @@ def filter_groups(
     return filtered, dropped
 
 
+def split_uniform_groups(groups: list[TrajectoryGroup]) -> tuple[list[TrajectoryGroup], list[TrajectoryGroup]]:
+    """
+    Split off the groups of two or more trajectories whose rewards are all equal.
+
+    Under a mean baseline such a group has zero advantage everywhere, so it carries no gradient.
+    The tolerance matches the zero-variance check of the advantage diagnostics.
+
+    Args:
+        groups: List of trajectory groups to split
+
+    Returns:
+        Tuple of (groups with reward variance or a single trajectory, uniform groups)
+    """
+    kept, uniform = [], []
+    for group in groups:
+        rewards = [traj.reward for traj in group.trajectories]
+        if len(rewards) > 1 and np.std(rewards) < 1e-8:
+            uniform.append(group)
+        else:
+            kept.append(group)
+    return kept, uniform
+
+
 def filter_episodes(
     episodes: list[Episode],
     dropped_groups: list[TrajectoryGroup],
@@ -190,7 +218,14 @@ def apply_rejection_sampling_and_filtering(
     # Step 2: Compute episode-level correctness metrics (always, for logging)
     update_episode_metrics(filtered_episodes, metrics)
 
-    # Step 3: Apply mode-specific logic (TODO(listar2000): implement a group-level rejection sampling)
+    # Step 3: Drop zero-variance groups; after Step 2, so the solve rates still count their tasks
+    if config.filter_uniform_groups:
+        filtered_groups, uniform_groups = split_uniform_groups(filtered_groups)
+        metrics.groups_dropped_uniform += len(uniform_groups)
+        metrics.groups_after_filter -= len(uniform_groups)
+        filtered_episodes = filter_episodes(filtered_episodes, uniform_groups)
+
+    # Step 4: Apply mode-specific logic (TODO(listar2000): implement a group-level rejection sampling)
     if config.mode == "none":
         # No rejection, just return filtered groups with metrics
         return filtered_groups, filtered_episodes, metrics.to_dict()
