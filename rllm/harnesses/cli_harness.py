@@ -32,11 +32,15 @@ import logging
 import shlex
 import uuid
 from abc import abstractmethod
+from typing import TYPE_CHECKING
 
 from rllm.env import env_int
 from rllm.sandbox.protocol import Sandbox
 from rllm.sandbox.sandboxed_flow import SandboxedAgentFlow
 from rllm.types import AgentConfig, Task
+
+if TYPE_CHECKING:
+    from rllm_model_gateway.models import TraceRecord
 
 logger = logging.getLogger(__name__)
 
@@ -268,6 +272,16 @@ class BaseCliHarness(SandboxedAgentFlow):
         operators have a captured log to read for debugging — Steps are
         built from gateway traces, not from this stdout.
         """
+
+    def trace_key(self, trace: TraceRecord) -> str | None:
+        """Hook: the trajectory a gateway trace belongs to.
+
+        Default ``None`` keeps every call in one trajectory. A CLI that runs
+        sub-agents or compaction calls can tag each request (with a header
+        listed in ``rllm.gateway.trace_headers``) and map the tag to a key
+        here; the engine then splits the rollout into one trajectory per key.
+        """
+        return None
 
     # ---------------------------------------------------------------------
     # Lifecycle

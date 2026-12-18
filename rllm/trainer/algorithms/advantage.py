@@ -72,14 +72,47 @@ def get_rllm_adv_estimator(name: str | rLLMAdvantageEstimator) -> Callable:
 
 
 @register_rllm_adv_estimator(rLLMAdvantageEstimator.GRPO)
-def calculate_grpo_advantages(rewards: list[np.ndarray], algorithm_config: AlgorithmConfig, **kwargs) -> tuple[list[np.ndarray], list[np.ndarray]]:
+def calculate_grpo_advantages(rewards: list[np.ndarray], algorithm_config: AlgorithmConfig, traj_groups: list[TrajectoryGroup] | None = None, **kwargs) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """GRPO: advantage = (reward - group mean) / group std (std optional).
+
+    A group holding trajectories split from rollouts by trace key takes its mean and std over one
+    reward per rollout, so a rollout split into more trajectories does not weigh more.
+    """
     norm_adv_by_std_in_grpo = algorithm_config.norm_adv_by_std_in_grpo
+    groups = traj_groups if traj_groups is not None else [None] * len(rewards)
     advantages_by_group, returns_by_group = zip(
-        *[calculate_grpo_advantages_per_group(group_rewards, norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo) for group_rewards in rewards],
+        *[_grpo_advantages(group_rewards, group, norm_adv_by_std_in_grpo) for group_rewards, group in zip(rewards, groups, strict=True)],
         strict=True,
     )
 
     return advantages_by_group, returns_by_group
+
+
+def _grpo_advantages(rewards: np.ndarray, group: TrajectoryGroup | None, norm_adv_by_std_in_grpo: bool) -> tuple[np.ndarray, np.ndarray]:
+    """GRPO advantages of one group's trajectories, with one sample per rollout when split by trace key."""
+    positions = _rollout_positions(group) if group is not None else None
+    if positions is None:
+        return calculate_grpo_advantages_per_group(rewards, norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo)
+
+    rollout_rewards = np.zeros(positions.max() + 1)
+    rollout_rewards[positions] = rewards
+    if not np.allclose(rewards, rollout_rewards[positions]):
+        raise ValueError(f"[group={group.group_id}] trajectories split from one rollout must share its reward")
+    advantages, returns = calculate_grpo_advantages_per_group(rollout_rewards, norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo)
+    return advantages[positions], returns[positions]
+
+
+def _rollout_positions(group: TrajectoryGroup) -> np.ndarray | None:
+    """Each trajectory's rollout position in the group when the group holds trajectories split by
+    trace key (``metadata["trace_key"]``, set by ``enrich_episode_with_traces``); None when every
+    trajectory is a sample of its own."""
+    if not any("trace_key" in (traj.metadata or {}) for traj in group.trajectories):
+        return None
+    if len(group.metadata) != len(group.trajectories):
+        raise ValueError(f"[group={group.group_id}] trajectories split by trace key need each trajectory's task_id and rollout_idx in the group metadata")
+    rollouts = [f"{meta['task_id']}:{meta['rollout_idx']}" for meta in group.metadata]
+    _, positions = np.unique(rollouts, return_inverse=True)
+    return positions.reshape(-1)
 
 
 @register_rllm_adv_estimator(rLLMAdvantageEstimator.REINFORCE)
