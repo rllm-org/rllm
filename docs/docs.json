@@ -203,5 +203,31 @@
         "href": "https://rllm-project.com/blog.html"
       }
     ]
-  }
+  },
+  "redirects": [
+    {
+      "source": "/experimental/advantage-estimator",
+      "destination": "/training/advantage-estimator"
+    },
+    {
+      "source": "/experimental/backend-protocol",
+      "destination": "/training/backend-protocol"
+    },
+    {
+      "source": "/experimental/configuration",
+      "destination": "/training/configuration"
+    },
+    {
+      "source": "/experimental/precompute-advantage",
+      "destination": "/training/precompute-advantage"
+    },
+    {
+      "source": "/experimental/unified-trainer",
+      "destination": "/training/unified-trainer"
+    },
+    {
+      "source": "/sdk/overview",
+      "destination": "/cookbooks/agent_frameworks"
+    }
+  ]
 }

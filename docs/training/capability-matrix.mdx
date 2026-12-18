@@ -74,7 +74,7 @@ These live in the backend-agnostic `AlgorithmConfig` / `base.yaml`, so they *loo
 </Warning>
 
 <Info>
-**Don't confuse "verl can do X" with "the unified trainer can do X".** Critic / value-function (GAE — generalized advantage estimation), KL-**in-reward**, true `per_step` stepwise advantage, and distillation are genuine verl capabilities — but they live on the **legacy** `AgentWorkflowPPOTrainer` (`rllm.trainer.agent_trainer.AgentTrainer` → `train_agent_ppo.py`), **not** on the `UnifiedTrainer` `VerlBackend` (which is the subject of this page; see the [two-`AgentTrainer`-classes warning](#dimension-2-launch-method) below). On the unified path `use_critic` is hardcoded `False`, KL-in-reward is rejected, and `per_step` is **silently coerced to `broadcast` with a `DeprecationWarning`** (it is never honored — a footgun in its own right).
+**Don't confuse "verl can do X" with "the unified trainer can do X".** Critic / value-function (GAE — generalized advantage estimation), KL-**in-reward**, true `per_step` stepwise advantage, and distillation are genuine verl capabilities — but they live on the **legacy** `AgentWorkflowPPOTrainer` (`rllm.trainer.agent_trainer.AgentTrainer` → `train_agent_ppo.py`), **not** on the `UnifiedTrainer` `VerlBackend` (which is the subject of this page; see the [two-`AgentTrainer`-classes warning](#dimension-2-—-launch-method) below). On the unified path `use_critic` is hardcoded `False`, KL-in-reward is rejected, and `per_step` is **silently coerced to `broadcast` with a `DeprecationWarning`** (it is never honored — a footgun in its own right).
 </Info>
 
 ## Dimension 2 — Launch method
