@@ -105,3 +105,14 @@ class TestEvalProxyManager:
         assert entry["litellm_params"]["model"] == "openai/openai/gpt-5.5"
         assert entry["litellm_params"]["api_key"] == "ok-orca-key"
         assert entry["litellm_params"]["api_base"] == "https://api.orcarouter.ai/v1"
+
+    def test_build_proxy_config_nodecode(self):
+        """Nodecode should route through the OpenAI adapter pinned to its api_base."""
+        pm = EvalProxyManager(provider="nodecode", model_name="nodecode-cyber-v1", api_key="sk-nc-test-key")
+        config = pm.build_proxy_config()
+
+        entry = config["model_list"][0]
+        assert entry["model_name"] == "nodecode-cyber-v1"
+        assert entry["litellm_params"]["model"] == "openai/nodecode-cyber-v1"
+        assert entry["litellm_params"]["api_key"] == "sk-nc-test-key"
+        assert entry["litellm_params"]["api_base"] == "https://api.nodecode.ai/v1"
