@@ -202,10 +202,11 @@ class TestConstants:
         assert info is not None
         assert info.default_model == "MiniMax-M3"
 
-    def test_minimax_models_include_m3(self):
-        """MiniMax model list should include the M3 flagship."""
+    def test_minimax_models_include_m4_and_m3(self):
+        """Both flagship models should be available in the interactive picker."""
         info = get_provider_info("minimax")
         assert info is not None
+        assert "MiniMax-M4" in info.models
         assert "MiniMax-M3" in info.models
 
     def test_minimax_models_include_m27_family(self):

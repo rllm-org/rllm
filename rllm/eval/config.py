@@ -246,6 +246,7 @@ PROVIDER_REGISTRY: list[ProviderInfo] = [
         default_model="MiniMax-M3",
         models=[
             "MiniMax-M3",
+            "MiniMax-M4",
             "MiniMax-M2.7",
             "MiniMax-M2.7-highspeed",
         ],
