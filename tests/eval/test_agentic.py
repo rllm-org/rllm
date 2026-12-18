@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from rllm.eval.evaluator_loader import load_evaluator
 from rllm.eval.reward_fns.bfcl import _compare_function_calls
 from rllm.types import Episode, Evaluator
@@ -57,6 +59,24 @@ class TestBFCLEvaluator:
         ep = Episode(artifacts={"answer": "", "tool_calls": []})
         result = evaluator.evaluate(task, ep)
         assert result.is_correct is False
+
+    @pytest.mark.parametrize(
+        ("expected_queries", "actual_queries", "reward"),
+        [
+            (["Paris", "Paris"], ["Paris"], 0.0),
+            (["Paris"], ["Paris", "Paris"], 0.0),
+            (["Paris", "Paris"], ["Paris", "Paris"], 1.0),
+            (["Paris", "Tokyo"], ["Tokyo", "Paris"], 1.0),
+        ],
+    )
+    def test_parallel_calls_match_one_to_one(self, expected_queries, actual_queries, reward):
+        evaluator = load_evaluator("bfcl_reward_fn")
+        task = {"ground_truth": [{"name": "get_weather", "arguments": {"city": city}} for city in expected_queries]}
+        answer = json.dumps([{"name": "get_weather", "arguments": {"city": city}} for city in actual_queries])
+
+        result = evaluator.evaluate(task, Episode(artifacts={"answer": answer}))
+
+        assert result.reward == reward
 
     def test_no_ground_truth(self):
         evaluator = load_evaluator("bfcl_reward_fn")
