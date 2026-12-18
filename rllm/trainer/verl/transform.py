@@ -316,17 +316,12 @@ def _process_trajectory(trajectory: Trajectory, task_id: str, accumulated: Accum
     def _new_segment(step):
         prompt = list(step.model_output.prompt_ids)
         action = list(step.model_output.completion_ids)
-        action_lp = list(step.model_output.logprobs or [])
-        # If logprobs missing/short, pad to action length with zeros so
-        # accumulator lists stay aligned. add_step skips logprobs entirely
-        # when the list is empty, but we keep parity with action_tokens.
-        if action_lp and len(action_lp) != len(action):
-            action_lp = list(action_lp) + [0.0] * (len(action) - len(action_lp))
+        action_lp = step.model_output.logprobs
         return {
             "prompt": prompt,
             "response": list(action),
             "mask": [1] * len(action),
-            "logprobs": list(action_lp),
+            "logprobs": list(action_lp) if action_lp is not None and len(action_lp) == len(action) else None,
             "full_seq": list(prompt) + list(action),
             "multi_modal": step.model_output.multi_modal_inputs or {},
             # Hold the latest step that produced routing in this segment. Each step's
@@ -356,7 +351,7 @@ def _process_trajectory(trajectory: Trajectory, task_id: str, accumulated: Accum
             step_id=trajectory.uid,
             multi_modal_inputs=seg["multi_modal"],
             advantage=None,
-            logprobs=seg["logprobs"] if seg["logprobs"] else None,
+            logprobs=seg["logprobs"],
             routing_matrices=routing_t,
         )
         accumulated.add_step(
@@ -376,16 +371,18 @@ def _process_trajectory(trajectory: Trajectory, task_id: str, accumulated: Accum
             # Cumulative — extend the current segment.
             delta_obs = prompt_ids[len(seg["full_seq"]) :]
             action = list(step.model_output.completion_ids)
-            action_lp = list(step.model_output.logprobs or [])
-            if action_lp and len(action_lp) != len(action):
-                action_lp = list(action_lp) + [0.0] * (len(action) - len(action_lp))
+            action_lp = step.model_output.logprobs
 
             seg["response"].extend(delta_obs)
             seg["response"].extend(action)
             seg["mask"].extend([0] * len(delta_obs))
             seg["mask"].extend([1] * len(action))
-            seg["logprobs"].extend([0.0] * len(delta_obs))
-            seg["logprobs"].extend(action_lp)
+            # Observation tokens can use placeholders. Every action needs its sampled logprob.
+            if seg["logprobs"] is not None and action_lp is not None and len(action_lp) == len(action):
+                seg["logprobs"].extend([0.0] * len(delta_obs))
+                seg["logprobs"].extend(action_lp)
+            else:
+                seg["logprobs"] = None
             seg["full_seq"].extend(delta_obs)
             seg["full_seq"].extend(action)
 
