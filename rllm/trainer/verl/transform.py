@@ -185,6 +185,13 @@ def _batch_tensors_and_build_data_proto(accumulated: AccumulatedData, pad_token_
         "is_pad_step": np.zeros(len(accumulated.trajectory_ids), dtype=bool),
         # Per-row trajectory role name (for per-role loss routing)
         "group_roles": np.array(accumulated.group_roles, dtype=object),
+        # Per-row truncation flag used by ``mask_truncated_samples``. A row is truncated if any of
+        # its steps stopped on the generation length limit, or if the (merged) response is longer
+        # than ``max_response_length`` and was cut by ``_pad_sequence_batch`` above.
+        "is_truncated": np.array(
+            [flag or len(resp) > max_response_length for flag, resp in zip(accumulated.is_truncated, accumulated.responses, strict=True)],
+            dtype=bool,
+        ),
     }
 
     # Include multi_modal_inputs in non_tensors if any are present
@@ -243,6 +250,11 @@ def _decode_routing_matrices(encoded: list[str] | None) -> torch.Tensor | None:
     dtype = np.dtype(header["dtype"])
     arr = np.frombuffer(base64.b64decode(encoded[1]), dtype=dtype).reshape(-1, num_layers, topk)
     return torch.from_numpy(arr.copy())
+
+
+def _step_hit_length_limit(step) -> bool:
+    """True if the step's generation stopped on the max-tokens limit rather than a stop token."""
+    return step.model_output is not None and step.model_output.finish_reason == "length"
 
 
 def _process_trajectory(trajectory: Trajectory, task_id: str, accumulated: AccumulatedData) -> int:
@@ -334,6 +346,7 @@ def _process_trajectory(trajectory: Trajectory, task_id: str, accumulated: Accum
             # by construction, so the last step's routing covers seg["full_seq"]. We
             # decode at emit time rather than per-step.
             "last_routing_step": step if step.routing_matrices else None,
+            "is_truncated": _step_hit_length_limit(step),
         }
 
     def _emit(seg):
@@ -358,6 +371,7 @@ def _process_trajectory(trajectory: Trajectory, task_id: str, accumulated: Accum
             advantage=None,
             logprobs=seg["logprobs"] if seg["logprobs"] else None,
             routing_matrices=routing_t,
+            is_truncated=seg["is_truncated"],
         )
         accumulated.add_step(
             step_data=step_data,
@@ -391,6 +405,7 @@ def _process_trajectory(trajectory: Trajectory, task_id: str, accumulated: Accum
 
             if step.routing_matrices is not None:
                 seg["last_routing_step"] = step
+            seg["is_truncated"] = seg["is_truncated"] or _step_hit_length_limit(step)
         else:
             # Non-cumulative — close out current segment, start a new one.
             _emit(seg)
@@ -571,6 +586,26 @@ def transform_trajectory_groups_to_dataproto(
     assert tokenizer is not None and hasattr(tokenizer, "pad_token_id"), "Tokenizer must have a pad token ID"
     pad_token_id = tokenizer.pad_token_id
     return _batch_tensors_and_build_data_proto(accumulated, pad_token_id, max_prompt_length, max_response_length, processor)
+
+
+def mask_truncated_samples(batch: DataProto) -> int:
+    """Exclude truncated rows from the loss by zeroing their ``response_mask`` in place.
+
+    Rows are flagged by ``is_truncated`` (set in ``_batch_tensors_and_build_data_proto``). The
+    rows are masked rather than dropped so the batch keeps the size it was padded to for the
+    data-parallel world size; this is the same way world-size padding rows are neutralised.
+
+    Returns:
+        Number of rows that were masked.
+    """
+    is_truncated = batch.non_tensor_batch.get("is_truncated")
+    if is_truncated is None:
+        return 0
+    is_truncated = np.asarray(is_truncated, dtype=bool)
+    if not is_truncated.any():
+        return 0
+    batch.batch["response_mask"][torch.from_numpy(is_truncated)] = 0
+    return int(is_truncated.sum())
 
 
 def update_dataproto_with_advantages(batch: DataProto, container: list[Episode] | list[TrajectoryGroup], mode: str = "broadcast") -> DataProto:
