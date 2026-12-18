@@ -138,6 +138,10 @@ harbor = [
     "harbor==0.3.0 ; python_version >= '3.12'",
 ]
 
+kosa8 = [
+    "kosa8>=0.12.0",
+]
+
 [tool.uv.sources]
 rllm-model-gateway = { path = "./rllm-model-gateway", editable = true }
 
