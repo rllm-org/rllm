@@ -40,6 +40,8 @@ from rllm.utils import colorful_print
 from rllm.workflows.workflow import TerminationReason
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from rllm_model_gateway.models import TraceRecord
 
     from rllm.gateway.manager import GatewayManager
@@ -106,6 +108,7 @@ def enrich_episode_with_traces(
     task: dict,
     *,
     strict: bool = True,
+    trace_key: Callable[[TraceRecord], str | None] | None = None,
 ) -> Episode:
     """Merge gateway traces into agent's lightweight Episode.
 
@@ -126,6 +129,10 @@ def enrich_episode_with_traces(
     LiteLLM proxy or OpenAI/Anthropic directly): empty token IDs are OK —
     the evaluator reads ``model_response`` / ``chat_completions``, which are
     populated regardless of token-ID availability.
+
+    ``trace_key`` (a harness's :meth:`trace_key`) splits a trajectory without
+    agent steps into one trajectory per key, in order of first appearance; each
+    keeps the original name and records its key in ``metadata["trace_key"]``.
     """
     if not traces:
         logger.warning("[%s] No traces found — returning episode without token data", uid)
@@ -206,8 +213,16 @@ def enrich_episode_with_traces(
             # No agent steps — assign all remaining traces to this trajectory
             # (common for single-trajectory agents that don't populate steps)
             remaining = training_steps[trace_idx:]
+            steps_by_key: dict[str | None, list[Step]] = {}
+            if trace_key is not None:
+                for step, trace in zip(remaining, traces[trace_idx:], strict=False):
+                    steps_by_key.setdefault(trace_key(trace), []).append(step)
             trace_idx += len(remaining)
             traj_steps = remaining
+            if len(steps_by_key) > 1:
+                for key, steps in steps_by_key.items():
+                    enriched_trajectories.append(Trajectory(name=traj.name, task=traj.task or task, steps=steps, reward=traj.reward, metadata={**(traj.metadata or {}), "trace_key": key}))
+                continue
 
         enriched_trajectories.append(
             Trajectory(
@@ -670,6 +685,7 @@ class AgentFlowEngine:
             uid,
             task_obj.metadata,
             strict=not is_validation,
+            trace_key=getattr(self.agent_flow, "trace_key", None),
         )
 
         # The hook-resolved evaluator always receives the Task (legacy

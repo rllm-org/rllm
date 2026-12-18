@@ -100,3 +100,5 @@ rllm eval gsm8k --agent my_pkg.my_module:MyHarness
 ```
 
 If your harness needs a sandbox, subclass `rllm.sandbox.SandboxedAgentFlow` instead — the Runner will provision a fresh sandbox per task.
+
+A CLI agent installed in the sandbox subclasses `rllm.harnesses.cli_harness.BaseCliHarness`, which builds the trajectory from the gateway's traces of its LLM calls. If the CLI also calls the model for sub-agents or context compaction, override `trace_key(trace)` to say which trajectory each call belongs to. Have the CLI tag each request with a header and list that header in `rllm.gateway.trace_headers`; the gateway keeps it in `trace.metadata["request_headers"]`. The engine then splits the rollout into one trajectory per key, and GRPO counts the rollout once.

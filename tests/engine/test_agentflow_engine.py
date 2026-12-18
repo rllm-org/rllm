@@ -189,3 +189,93 @@ def test_env_flow_receives_sandbox_and_container_url():
 
     assert seen["env"] is sandbox
     assert seen["base_url"].startswith("http://host.docker.internal:9131/")
+
+
+def _tagged_trace(i: int, tag: str | None):
+    """A trace whose request carried tag in the X-Agent header (none when tag is None)."""
+    from rllm_model_gateway.models import TraceRecord
+
+    return TraceRecord(
+        trace_id=f"t{i}",
+        session_id="task:0",
+        model="m",
+        messages=[{"role": "user", "content": f"Q{i}"}],
+        response_message={"role": "assistant", "content": f"A{i}"},
+        prompt_token_ids=[1, 2, i],
+        completion_token_ids=[3, i],
+        logprobs=[-0.1, -0.2],
+        finish_reason="stop",
+        metadata={"request_headers": {"x-agent": tag}} if tag is not None else {},
+    )
+
+
+def _header_key(trace):
+    return trace.metadata.get("request_headers", {}).get("x-agent")
+
+
+def test_enrich_splits_steps_by_trace_key_in_first_seen_order():
+    from rllm.engine.agentflow_engine import enrich_episode_with_traces
+
+    tags = ["main", "main", "explore", None, "main", "explore"]
+    traces = [_tagged_trace(i, tag) for i, tag in enumerate(tags)]
+    raw = Episode(trajectories=[Trajectory(name="cli", metadata={"origin": "cli"})])
+
+    episode = enrich_episode_with_traces(raw, traces, "task:0", {}, trace_key=_header_key)
+
+    assert [t.name for t in episode.trajectories] == ["cli"] * 3
+    assert [t.metadata for t in episode.trajectories] == [
+        {"origin": "cli", "trace_key": "main"},
+        {"origin": "cli", "trace_key": "explore"},
+        {"origin": "cli", "trace_key": None},
+    ]
+    assert [[s.prompt_ids[-1] for s in t.steps] for t in episode.trajectories] == [[0, 1, 4], [2, 5], [3]]
+    assert episode.metrics["steps_collected"] == 6
+
+
+@pytest.mark.parametrize("trace_key", [None, lambda trace: "main"])
+def test_enrich_keeps_one_trajectory_without_distinct_keys(trace_key):
+    from rllm.engine.agentflow_engine import enrich_episode_with_traces
+
+    traces = [_tagged_trace(i, "main") for i in range(3)]
+    raw = Episode(trajectories=[Trajectory(name="cli")])
+
+    episode = enrich_episode_with_traces(raw, traces, "task:0", {}, trace_key=trace_key)
+
+    assert len(episode.trajectories) == 1
+    assert episode.trajectories[0].uid == raw.trajectories[0].uid
+    assert "trace_key" not in (episode.trajectories[0].metadata or {})
+    assert len(episode.trajectories[0].steps) == 3
+
+
+def test_engine_splits_by_the_flows_trace_key_and_shares_the_reward():
+    class _TaggingFlow:
+        name = "tagging"
+
+        def run(self, task, config):
+            return None
+
+        def trace_key(self, trace):
+            return _header_key(trace)
+
+    class _OneEvaluator:
+        def evaluate(self, task, episode):
+            return EvalOutput(reward=1.0, is_correct=True)
+
+    traces = [_tagged_trace(i, tag) for i, tag in enumerate(["main", "compact", "main"])]
+    engine = AgentFlowEngine(
+        agent_flow=_TaggingFlow(),
+        evaluator=_OneEvaluator(),
+        gateway=_Gateway(traces=traces),
+        model="test-model",
+        n_parallel_tasks=1,
+    )
+    task = task_from_row({"question": "q"}, "task")
+    try:
+        episode = asyncio.run(engine._run_single(task, "task:0", is_validation=False))
+    finally:
+        engine.shutdown()
+
+    assert [(t.name, t.metadata["trace_key"], len(t.steps), t.reward) for t in episode.trajectories] == [
+        ("tagging", "main", 2, 1.0),
+        ("tagging", "compact", 1, 1.0),
+    ]

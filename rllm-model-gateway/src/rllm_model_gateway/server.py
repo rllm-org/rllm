@@ -202,6 +202,7 @@ def create_app(
         local_handler=local_handler,
         cumulative_token_mode=config.cumulative_token_mode,
         renderer=renderer,
+        trace_headers=config.trace_headers,
     )
     sessions = SessionManager(store)
 
@@ -503,6 +504,8 @@ def _load_config(args: argparse.Namespace) -> GatewayConfig:
         data["cumulative_token_mode"] = True
     if getattr(args, "renderer_family", None) is not None:
         data["renderer_family"] = args.renderer_family
+    if getattr(args, "trace_header", None):
+        data["trace_headers"] = args.trace_header
 
     # Workers from CLI --worker flags (WorkerConfig validator auto-splits URLs)
     worker_urls = getattr(args, "worker", None) or []
@@ -552,6 +555,13 @@ def main() -> None:
         "is a huggingface model id, but if --model is a local path, you must explicitly set it. "
         "Check the supported model families in MODEL_RENDERER_MAP of "
         "https://github.com/PrimeIntellect-ai/renderers/blob/main/renderers/base.py",
+    )
+
+    parser.add_argument(
+        "--trace-header",
+        type=str,
+        action="append",
+        help="Request header to copy into each trace's metadata (can be repeated)",
     )
 
     args = parser.parse_args()
