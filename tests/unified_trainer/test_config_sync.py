@@ -381,3 +381,19 @@ def test_asymmetric_clip_propagates_to_rllm(propagate):
     )
     assert cfg.rllm.algorithm.eps_clip == 0.2
     assert cfg.rllm.algorithm.eps_clip_high == 0.28
+
+
+# ---------------------------------------------------------------------------
+# rollout-mean: rLLM's own aggregation, run by verl as seq-mean-token-sum
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("explicit_keys", [set(), {"rllm.algorithm.loss_agg_mode"}])
+def test_rollout_mean_maps_to_seq_mean_token_sum(propagate, explicit_keys):
+    """Set in yaml or on the CLI → verl gets seq-mean-token-sum, also after the Ray actor's second sync."""
+    cfg = _make_config()
+    cfg.rllm.algorithm.loss_agg_mode = "rollout-mean"
+    cfg = propagate(cfg, explicit_keys=explicit_keys)
+    cfg = propagate(cfg, explicit_keys=explicit_keys)
+    assert cfg.rllm.algorithm.loss_agg_mode == "rollout-mean"
+    assert cfg.actor_rollout_ref.actor.loss_agg_mode == "seq-mean-token-sum"

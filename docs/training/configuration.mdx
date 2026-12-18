@@ -103,6 +103,7 @@ RL algorithm and advantage estimation settings.
 | `adv_estimator` | `str` | `grpo` | Advantage estimator (options: `grpo`, `reinforce`, `reinforce_plus_plus_baseline`, `rloo`) |
 | `norm_adv_by_std_in_grpo` | `bool` | `True` | Whether to normalize advantages by standard deviation in GRPO |
 | `loss_fn` | `str \| null` | `null` | Loss function for Tinker backend (options: `importance_sampling`, `ppo`, `cispo`, `dro`, `cross_entropy`) |
+| `loss_agg_mode` | `str \| null` | `null` | Loss aggregation (options: `token-mean`, `seq-mean-token-sum`, `seq-mean-token-mean`, `rollout-mean`). `rollout-mean` (verl, synchronous training) weighs every rollout equally and averages over its action tokens, however the rollout was split into rows; it needs `actor_rollout_ref.actor.ppo_mini_batch_size == data.train_batch_size`, `trainer.balance_batch=true`, and no entropy or KL loss (`actor_rollout_ref.actor.entropy_coeff=0`, `kl_beta=0`) |
 
 ### Stepwise advantage configuration
 
@@ -329,6 +330,7 @@ The shared-keys table:
 Two extra rules sit alongside this table:
 
 - **`actor.use_kl_loss` is derived** from `kl_beta`: if you do not explicitly set `actor_rollout_ref.actor.use_kl_loss` on the CLI, `sync_config` sets it to `(kl_beta > 0)`. Setting `rllm.algorithm.kl_beta` also mirrors into `actor_rollout_ref.actor.kl_loss_coef`. Setting the Verl-native coefficient still backfills `rllm.algorithm.kl_beta` for now, with a deprecation warning.
+- **`rollout-mean` maps to `seq-mean-token-sum`.** verl has no `rollout-mean`: when `rllm.algorithm.loss_agg_mode=rollout-mean`, `actor_rollout_ref.actor.loss_agg_mode` is set to `seq-mean-token-sum`, and the backend scales each row's advantages by its rollout's action-token count and divides by the number of rollouts in the batch.
 - **`clip_ratio` family.** `rllm.algorithm.eps_clip` mirrors to `actor_rollout_ref.actor.clip_ratio` and `actor_rollout_ref.actor.clip_ratio_low`. If `rllm.algorithm.eps_clip_high` is set, it mirrors to `actor_rollout_ref.actor.clip_ratio_high`; otherwise the upper bound mirrors `eps_clip`. Verl-native `clip_ratio`, `clip_ratio_low`, and `clip_ratio_high` still backfill the rLLM values for now when the rLLM side is not set, with deprecation warnings.
 
 It also extends the Hydra search path so `/ppo_trainer` resolves:

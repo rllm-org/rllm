@@ -101,6 +101,29 @@ def _get_verl_known_losses() -> set[str]:
     return _VERL_KNOWN_LOSSES
 
 
+def _scale_advantages_by_rollout_tokens(batch: DataProto) -> None:
+    """Divide each row's advantages by its rollout's action-token count, summed over all its rows.
+
+    Aggregated by ``seq-mean-token-sum`` over the batch's rollout count, this weighs every rollout
+    equally and averages over its action tokens, however it was split into rows (rollout-mean). The
+    clipped PPO loss scales linearly with a positive factor on the advantage, so this is exact. Pad
+    rows have no action tokens and zero advantages, so they add nothing to the counts and stay zero.
+    """
+    advantages = batch.batch["advantages"]
+    _, rollout = np.unique(batch.non_tensor_batch["episode_ids"], return_inverse=True)
+    rollout = torch.as_tensor(rollout.reshape(-1), device=advantages.device)
+    row_tokens = batch.batch["response_mask"].sum(dim=-1).to(advantages.dtype)
+    rollout_tokens = torch.zeros(int(rollout.max()) + 1, dtype=advantages.dtype, device=advantages.device)
+    rollout_tokens.index_add_(0, rollout, row_tokens)
+    batch.batch["advantages"] = advantages / rollout_tokens[rollout].clamp(min=1).unsqueeze(-1)
+
+
+def _count_rollouts(batch: DataProto) -> int:
+    """Number of rollouts with non-pad rows in the batch."""
+    is_pad = batch.non_tensor_batch["is_pad_step"].astype(bool)
+    return len(set(batch.non_tensor_batch["episode_ids"][~is_pad]))
+
+
 class VerlBackend(BackendProtocol[Iterable, DataProto]):
     """Verl backend for the unified trainer."""
 
@@ -383,6 +406,9 @@ class VerlBackend(BackendProtocol[Iterable, DataProto]):
         if rc.get("bypass_mode", False) and rc.get("tis_mode") is not None:
             raise ValueError("bypass_mode=True and tis_mode!=None is invalid: IS correction is meaningless when π_old = π_rollout")
 
+        if self._rollout_mean:
+            self._validate_rollout_mean()
+
         assert not self.config.algorithm.get("use_kl_in_reward", False), "only KL-in-loss is supported"
 
         reward_model_cfg = self.config.get("reward", {}).get("reward_model", {})
@@ -395,6 +421,27 @@ class VerlBackend(BackendProtocol[Iterable, DataProto]):
             strategy = self.config.actor_rollout_ref.actor.strategy
             if strategy != "megatron":
                 raise ValueError(f"router_replay={router_replay_mode!r} requires actor.strategy='megatron', got {strategy!r}")
+
+    @property
+    def _rollout_mean(self) -> bool:
+        """Whether every rollout weighs the same in the loss (``rllm.algorithm.loss_agg_mode=rollout-mean``)."""
+        return self.config.rllm.algorithm.get("loss_agg_mode") == "rollout-mean"
+
+    def _validate_rollout_mean(self) -> None:
+        """rollout-mean is exact only when all rows of a rollout land in one update. That takes one
+        update per batch, and ``trainer.balance_batch``, whose padding step sizes that update to the
+        whole batch. It scales the advantages alone, so the loss can have no entropy or KL term."""
+        actor = self.config.actor_rollout_ref.actor
+        if self.is_separated:
+            raise ValueError("loss_agg_mode=rollout-mean needs synchronous training: the fully-async path builds rows per group, not per rollout")
+        if actor.ppo_mini_batch_size != self.config.data.train_batch_size:
+            raise ValueError("loss_agg_mode=rollout-mean needs one update per batch (actor_rollout_ref.actor.ppo_mini_batch_size == data.train_batch_size), so all rows of a rollout share an update")
+        if not self.config.trainer.balance_batch:
+            raise ValueError("loss_agg_mode=rollout-mean needs trainer.balance_batch=true, which sizes the update to the whole batch")
+        if actor.entropy_coeff != 0:
+            raise ValueError("loss_agg_mode=rollout-mean needs actor_rollout_ref.actor.entropy_coeff=0: the entropy loss would sum over each rollout's tokens instead of averaging")
+        if actor.use_kl_loss:
+            raise ValueError("loss_agg_mode=rollout-mean needs rllm.algorithm.kl_beta=0: the KL loss would sum over each rollout's tokens instead of averaging")
 
     async def generate_episodes(self, batch: Any, agent_workflow_engine: UnifiedWorkflowEngine, is_validation: bool = False, **kwargs) -> list[Episode]:
         """Generate episodes using the workflow engine.
@@ -723,6 +770,12 @@ class VerlBackend(BackendProtocol[Iterable, DataProto]):
         with simple_timer("adv", trainer_state.timing_dict):
             adv_metrics = collect_reward_and_advantage_from_trajectory_groups(trajectory_groups, algorithm_config)
             updated_batch = update_dataproto_with_advantages(batch, episodes, mode=algorithm_config.stepwise_advantage_mode)
+            if self._rollout_mean:
+                # Scale each rollout's rows by its token count, and average over the rollouts left
+                # after filtering, not the configured count (validate_config ensures one update).
+                _scale_advantages_by_rollout_tokens(updated_batch)
+                updated_batch.meta_info["rllm_actor_global_batch_size"] = _count_rollouts(updated_batch)
+                trainer_state.metrics["actor/global_batch_rollouts"] = updated_batch.meta_info["rllm_actor_global_batch_size"]
 
         trainer_state.metrics.update(adv_metrics)
         trainer_state.backend_batch = updated_batch
