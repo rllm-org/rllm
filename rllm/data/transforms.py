@@ -388,6 +388,7 @@ def multichallenge_transform(row: dict) -> dict:
         "turns": turns,
         "question": row.get("TARGET_QUESTION", ""),
         "ground_truth": row.get("PASS_CRITERIA", ""),
+        "rubric": row.get("PASS_CRITERIA", ""),
         "data_source": "multichallenge",
         "axis": row.get("AXIS", ""),
     }
