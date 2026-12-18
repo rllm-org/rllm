@@ -1,8 +1,11 @@
 import json
+import logging
 from abc import ABC, abstractmethod
 from typing import Any
 
 from rllm.tools.tool_base import ToolCall
+
+logger = logging.getLogger(__name__)
 
 
 class ToolParser(ABC):
@@ -222,32 +225,61 @@ class QwenToolParser(ToolParser):
 
         tool_calls: list[dict[str, Any]] = []
 
-        # Return empty list if no tool calls found
-        if self.tool_call_begin not in text:
-            return tool_calls
-
-        # Process all tool calls in the text
-        while self.tool_call_begin in text:
-            start = text.find(self.tool_call_begin) + len(self.tool_call_begin)
-            end = text.find(self.tool_call_end)
+        # Process all tool calls in the text. Model output is untrusted: a block
+        # that is not a well-formed call is skipped instead of raising, so one
+        # bad block neither aborts the rollout nor hides the calls after it.
+        pos = 0
+        while True:
+            begin = text.find(self.tool_call_begin, pos)
+            if begin == -1:
+                break
+            start = begin + len(self.tool_call_begin)
+            # Look for the closing tag after this opening tag, not anywhere in the text.
+            end = text.find(self.tool_call_end, start)
             if end == -1:
                 break
+            pos = end + len(self.tool_call_end)
 
-            # Extract and parse the JSON content
             json_content = text[start:end].strip()
-            try:
-                call_data = json.loads(json_content)
-                # Convert to common format matching parse_tool_calls output
-                tool_calls.append({"name": call_data["name"], "arguments": call_data["arguments"]})
-            except json.JSONDecodeError:
-                print(f"Error parsing tool call: {json_content}")
-                text = text[end + len(self.tool_call_end) :]
+            call = self._parse_qwen_tool_call_block(json_content)
+            if call is None:
+                logger.warning("Skipping malformed tool call: %s", json_content[:500])
                 continue
-
-            # Move to next potential tool call
-            text = text[end + len(self.tool_call_end) :]
+            tool_calls.append(call)
 
         return tool_calls
+
+    @staticmethod
+    def _parse_qwen_tool_call_block(json_content: str) -> dict[str, Any] | None:
+        """Parse the body of one ``<tool_call>`` block, or return None if it is not a valid call.
+
+        A valid call is a JSON object with a non-empty string ``name``. ``arguments``
+        may be omitted or null (a call to a tool without parameters), an object, or a
+        JSON-encoded object string (the OpenAI wire format).
+        """
+        try:
+            call_data = json.loads(json_content)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(call_data, dict):
+            return None
+
+        name = call_data.get("name")
+        if not isinstance(name, str) or not name:
+            return None
+
+        arguments = call_data.get("arguments")
+        if arguments is None:
+            arguments = {}
+        elif isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments) if arguments.strip() else {}
+            except json.JSONDecodeError:
+                return None
+        if not isinstance(arguments, dict):
+            return None
+
+        return {"name": name, "arguments": arguments}
 
     def get_tool_prompt(self, tools_schema: str) -> str:
         return f"""
