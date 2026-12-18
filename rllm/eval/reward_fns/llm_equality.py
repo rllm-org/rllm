@@ -119,8 +119,11 @@ def _call_judge(candidate: str, reference: str, judge_model: str | None, judge_b
         result_text = response.choices[0].message.content or ""
         m = re.search(r"\{[^}]+\}", result_text)
         if m:
-            result = json.loads(m.group())
-            return bool(result.get("equivalent", False))
+            verdict = json.loads(m.group()).get("equivalent")
+            if isinstance(verdict, bool):
+                return verdict
+            if isinstance(verdict, str):
+                return {"true": True, "false": False}.get(verdict.strip().casefold())
         return None
     except Exception as e:
         logger.warning("LLM equality judge call failed: %s", e)
