@@ -141,3 +141,96 @@ class TestRewardSearchFnCall:
         assert output.is_correct is False
         assert output.reward == RewardConfig().unk_error_reward
         assert "error" in output.metadata
+
+    def test_negated_boxed_answer_scores_zero(self, reward):
+        """A negated \\boxed{...} answer must not receive credit."""
+        output = reward(
+            RewardInput(
+                task_info={"ground_truth": "Paris"},
+                action=r"The answer is definitely not \boxed{Paris}.",
+            )
+        )
+        assert output.is_correct is False
+        assert output.reward == 0.0
+
+    def test_negated_boxed_falls_through_to_affirmative_answer(self, reward):
+        """When a negated \\boxed{} is followed by a positive answer, score the positive one."""
+        wrong = reward(
+            RewardInput(
+                task_info={"ground_truth": "Paris"},
+                action=r"The answer is definitely not \boxed{Paris}, it is Lyon.",
+            )
+        )
+        assert wrong.is_correct is False
+        assert wrong.reward == 0.0
+
+        right = reward(
+            RewardInput(
+                task_info={"ground_truth": "Lyon"},
+                action=r"The answer is definitely not \boxed{Paris}, it is \boxed{Lyon}.",
+            )
+        )
+        assert right.is_correct is True
+        assert right.reward == 1.0
+
+    def test_post_negated_boxed_entity_scores_zero(self, reward):
+        output = reward(
+            RewardInput(
+                task_info={"ground_truth": "Alan Turing"},
+                action=r"\boxed{Alan Turing} is not the correct answer.",
+            )
+        )
+        assert output.is_correct is False
+        assert output.reward == 0.0
+
+    def test_refusal_with_incidental_year_scores_zero(self, reward):
+        """Refusals containing an incidental 4-digit year must not score via date extraction."""
+        output = reward(
+            RewardInput(
+                task_info={"ground_truth": "1969"},
+                action="I don't know when this happened, though 1969 was a notable year.",
+            )
+        )
+        assert output.is_correct is False
+        assert output.reward == 0.0
+
+    def test_refusal_with_question_echo_scores_zero(self, reward):
+        """Refusals or interrogative echoes must not extract capitalized phrases as answers."""
+        output = reward(
+            RewardInput(
+                task_info={"ground_truth": "Alan Turing"},
+                action="I cannot answer who the father of computer science is. Could it be The Turing?",
+            )
+        )
+        assert output.is_correct is False
+        assert output.reward == 0.0
+
+        question_only = reward(
+            RewardInput(
+                task_info={"ground_truth": "Alan Turing"},
+                action="Could it be The Turing?",
+            )
+        )
+        assert question_only.is_correct is False
+        assert question_only.reward == 0.0
+
+    def test_hesitation_followed_by_explicit_boxed_answer_still_passes(self, reward):
+        """Initial uncertainty followed by an explicit positive \\boxed{} answer still earns credit."""
+        output = reward(
+            RewardInput(
+                task_info={"ground_truth": "Paris"},
+                action=r"I wasn't sure at first, but the final answer is \boxed{Paris}.",
+            )
+        )
+        assert output.is_correct is True
+        assert output.reward == 1.0
+
+    def test_no_doubt_affirmation_not_treated_as_negation(self, reward):
+        output = reward(
+            RewardInput(
+                task_info={"ground_truth": "Paris"},
+                action=r"There is no doubt the answer is \boxed{Paris}.",
+            )
+        )
+        assert output.is_correct is True
+        assert output.reward == 1.0

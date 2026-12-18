@@ -5,6 +5,141 @@ from typing import Any
 
 from rllm.rewards.reward_types import RewardConfig, RewardInput, RewardOutput
 
+_PRE_NEGATION_RE = re.compile(
+    r"\b(?:"
+    r"not|never|neither|nor"
+    r"|isn't|aren't|wasn't|weren't"
+    r"|cannot|can't|couldn't|won't|wouldn't|don't|doesn't|didn't"
+    r"|without|except|excluding|unlike"
+    r"|rather\s+than|instead\s+of|ruled\s+out|incorrect|wrong"
+    r"|no\s+(?:longer|way)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_POST_NEGATION_RE = re.compile(
+    r"\b(?:"
+    r"(?:is|was|are|were)\s+(?:not|incorrect|wrong|false|ruled\s+out)"
+    r"|isn't|wasn't|aren't|weren't"
+    r"|(?:cannot|can't)\s+be"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_REFUSAL_RE = re.compile(
+    r"\b(?:"
+    r"i\s+(?:do\s+not|don't)\s+know"
+    r"|i\s+(?:do\s+not|don't)\s+(?:have|possess)\s+(?:enough\s+)?(?:information|knowledge|context)"
+    r"|i\s+(?:cannot|can\s+not|can't)\s+(?:answer|determine|say|tell|verify|confirm|solve|recall|remember|provide)"
+    r"|i\s+(?:am|'m)\s+(?:unable|not\s+able)\s+to\s+(?:answer|determine|say|tell|verify|confirm|solve)"
+    r"|i\s+(?:am|'m)\s+(?:not\s+sure|unsure|uncertain)"
+    r"|(?:have|has)\s+no\s+(?:idea|clue)"
+    r"|(?:cannot|can't|unable\s+to)\s+be\s+determined"
+    r"|insufficient\s+information"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_AFTER_REFUSAL_RE = re.compile(
+    r"\b(?:but|however|still|nevertheless)\b[^.!?]*\b(?:final\s+|correct\s+)?answer\s+is\s*:?\s*([^.!?]+)",
+    re.IGNORECASE,
+)
+
+_LEADING_NON_NAME_WORDS = frozenset(
+    {
+        "The",
+        "This",
+        "That",
+        "These",
+        "Those",
+        "Could",
+        "Would",
+        "Should",
+        "Might",
+        "Maybe",
+        "However",
+        "Interestingly",
+        "Unfortunately",
+        "Sorry",
+        "Please",
+        "Although",
+        "Though",
+        "Because",
+        "Since",
+        "While",
+        "When",
+        "Where",
+        "What",
+        "Who",
+        "Why",
+        "How",
+        "Yes",
+        "No",
+        "Not",
+        "Never",
+        "Perhaps",
+    }
+)
+
+
+def _clause_bounds(text: str, start: int, end: int) -> tuple[int, int]:
+    clause_start = 0
+    for m in re.finditer(r"[.!?;,:]", text[:start]):
+        clause_start = m.end()
+    m_end = re.search(r"[.!?;,:]", text[end:])
+    clause_end = end + m_end.start() if m_end else len(text)
+    return clause_start, clause_end
+
+
+def _is_negated_span(text: str, start: int, end: int) -> bool:
+    clause_start, clause_end = _clause_bounds(text, start, end)
+    prefix = text[clause_start:start]
+    suffix = text[end:clause_end]
+    return bool(_PRE_NEGATION_RE.search(prefix) or _POST_NEGATION_RE.search(suffix))
+
+
+def _is_in_question(text: str, start: int, end: int) -> bool:
+    m_end = re.search(r"[.!?]", text[end:])
+    return bool(m_end and m_end.group(0) == "?")
+
+
+def _find_all_boxed(text: str) -> list[tuple[str, int, int]]:
+    """Find all ``\\boxed{...}`` (or ``boxed{...}``) spans with proper nesting."""
+    results: list[tuple[str, int, int]] = []
+    pos = 0
+    while pos < len(text):
+        i = text.find("boxed{", pos)
+        if i == -1:
+            break
+        full_start = i - 1 if i > 0 and text[i - 1] == "\\" else i
+        content_start = i + 6
+        depth = 1
+        j = content_start
+        while depth and j < len(text):
+            depth += (text[j] == "{") - (text[j] == "}")
+            j += 1
+        if depth:
+            break
+        results.append((text[content_start : j - 1].strip(), full_start, j))
+        pos = j
+    return results
+
+
+def _split_affirmative_sentences(text: str) -> list[str]:
+    """Return non-question, non-negated sentences for fallback extraction."""
+    sentences: list[str] = []
+    for m in re.finditer(r"[^.!?]+[.!?]?", text):
+        raw = m.group(0).strip()
+        if not raw or raw.endswith("?"):
+            continue
+        clean = raw.rstrip(".!?").strip()
+        if not clean:
+            continue
+        if _PRE_NEGATION_RE.search(clean) or _POST_NEGATION_RE.search(clean) or _REFUSAL_RE.search(clean):
+            continue
+        sentences.append(clean)
+    return sentences
+
 
 class RewardSearchFn:
     def __init__(self, config: RewardConfig):
@@ -65,41 +200,40 @@ class RewardSearchFn:
         if not response:
             return ""
 
-        # 1. HIGHEST PRIORITY: Look for \boxed{} or \boxed[] content
-        def unbox(s: str) -> str | None:
-            """Extract content from \boxed{} with proper nesting support"""
-            try:
-                i = s.find("boxed{")
-                if i == -1:
-                    return None
-                i += 6  # 6 == len("boxed{")
-                depth = 1
-                j = i
-                while depth and j < len(s):
-                    depth += (s[j] == "{") - (s[j] == "}")
-                    j += 1
-                if depth:
-                    return None  # unbalanced braces
-                return s[i : j - 1]
-            except (IndexError, ValueError):
-                return None
+        # 1. HIGHEST PRIORITY: Look for non-negated \boxed{} content
+        boxed_matches = _find_all_boxed(response)
+        valid_boxed = [
+            content
+            for content, start, end in boxed_matches
+            if content and not _is_negated_span(response, start, end) and not _is_in_question(response, start, end) and not _PRE_NEGATION_RE.match(content)
+        ]
+        if valid_boxed:
+            return valid_boxed[-1]
 
-        boxed_content = unbox(response)
-
-        if boxed_content is not None:
-            return boxed_content.strip()
+        # Guard against refusals (e.g., "I don't know...") unless followed by an explicit answer
+        if _REFUSAL_RE.search(response):
+            explicit_match = _EXPLICIT_AFTER_REFUSAL_RE.search(response)
+            if explicit_match:
+                candidate = re.sub(r"^\W+|\W+$", "", explicit_match.group(1).strip())
+                if candidate and not _PRE_NEGATION_RE.search(candidate):
+                    return candidate
+            return ""
 
         bold_patterns = [
             r"\*\*([^*]+)\*\*",
             r"\*([^*]+)\*",
         ]
         for pattern in bold_patterns:
-            matches = re.findall(pattern, response)
-            if matches:
-                # Return the most substantive bold text (longer than 2 chars, not just punctuation)
-                substantive_matches = [m.strip() for m in matches if len(m.strip()) > 2 and not re.match(r"^[^\w]*$", m.strip())]
-                if substantive_matches:
-                    return substantive_matches[0]
+            for m in re.finditer(pattern, response):
+                cand = m.group(1).strip()
+                if (
+                    len(cand) > 2
+                    and not re.match(r"^[^\w]*$", cand)
+                    and not _PRE_NEGATION_RE.match(cand)
+                    and not _is_negated_span(response, m.start(), m.end())
+                    and not _is_in_question(response, m.start(), m.end())
+                ):
+                    return cand
 
         # 3. Extract dates (years, full dates)
         date_patterns = [
@@ -109,19 +243,20 @@ class RewardSearchFn:
             r"\b\d{4}\b",
         ]
         for pattern in date_patterns:
-            matches = re.findall(pattern, response, re.IGNORECASE)
-            if matches:
-                return matches[0]
+            for m in re.finditer(pattern, response, re.IGNORECASE):
+                if not _is_negated_span(response, m.start(), m.end()) and not _is_in_question(response, m.start(), m.end()):
+                    return m.group(0)
 
         # 4. Extract names (proper nouns - capitalized words)
         name_pattern = r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b"
-        name_matches = re.findall(name_pattern, response)
-        if name_matches:
-            # Filter out common non-name phrases
-            non_names = {"United States", "New York", "Los Angeles", "Great Britain", "Middle East", "South Africa"}
-            valid_names = [name for name in name_matches if name not in non_names and len(name.split()) <= 4]
-            if valid_names:
-                return valid_names[0]
+        non_names = {"United States", "New York", "Los Angeles", "Great Britain", "Middle East", "South Africa"}
+        for m in re.finditer(name_pattern, response):
+            name = m.group(0)
+            words = name.split()
+            if name in non_names or len(words) > 4 or words[0] in _LEADING_NON_NAME_WORDS:
+                continue
+            if not _is_negated_span(response, m.start(), m.end()) and not _is_in_question(response, m.start(), m.end()):
+                return name
 
         # 5. Extract numbers with context (for "how many", "when", etc.)
         number_patterns = [
@@ -129,31 +264,32 @@ class RewardSearchFn:
             r"\b(\d+(?:,\d{3})*(?:\.\d+)?)\b",
         ]
         for pattern in number_patterns:
-            matches = re.findall(pattern, response)
-            if matches:
-                return matches[0]
+            for m in re.finditer(pattern, response):
+                if not _is_negated_span(response, m.start(), m.end()) and not _is_in_question(response, m.start(), m.end()):
+                    return m.group(1)
 
         # 6. Look for direct answer patterns (improved)
         answer_patterns = [
-            r"(?:the\s+)?(?:correct\s+)?answer\s+is\s*:?\s*([^.!?]+)",
-            r"(?:therefore|thus|so|hence)\s*,?\s*([^.!?]+)",
-            r"(?:in\s+conclusion|to\s+summarize|in\s+summary)\s*,?\s*([^.!?]+)",
+            r"(?:the\s+)?(?:correct\s+)?answer\s+is\s*:?\s*([^.!?,;]+)",
+            r"(?:therefore|thus|so|hence)\s*,?\s*([^.!?,;]+)",
+            r"(?:in\s+conclusion|to\s+summarize|in\s+summary)\s*,?\s*([^.!?,;]+)",
             r"(?:^|\.\s+)([A-Z][^.!?]*(?:was|is|are|were)\s+[^.!?]+)",  # Declarative statements
-            r"(?:the\s+answer\s+would\s+be|it\s+(?:is|was))\s*:?\s*([^.!?]+)",
+            r"(?:the\s+answer\s+would\s+be|it\s+(?:is|was))\s*:?\s*([^.!?,;]+)",
         ]
 
         for pattern in answer_patterns:
-            match = re.search(pattern, response, re.IGNORECASE | re.MULTILINE)
-            if match:
+            for match in re.finditer(pattern, response, re.IGNORECASE | re.MULTILINE):
+                if _is_negated_span(response, match.start(1), match.end(1)) or _is_in_question(response, match.start(1), match.end(1)):
+                    continue
                 answer = match.group(1).strip()
-                # Clean up the answer
                 answer = re.sub(r"^\W+|\W+$", "", answer)  # Remove leading/trailing punctuation
-                if len(answer) > 3:  # Must be substantive
+                if len(answer) > 3 and not _PRE_NEGATION_RE.search(answer) and not _POST_NEGATION_RE.search(answer):
                     return answer
 
-        # 7. Try to find the most informative sentence (contains key words)
-        sentences = [s.strip() for s in re.split(r"[.!?]+", response) if len(s.strip()) > 10]
-        if sentences:
+        # 7. Try to find the most informative affirmative sentence
+        affirmative_sentences = _split_affirmative_sentences(response)
+        long_sentences = [s for s in affirmative_sentences if len(s) > 10]
+        if long_sentences:
             # Score sentences based on information content
             def score_sentence(sentence):
                 score = 0
@@ -168,19 +304,22 @@ class RewardSearchFn:
                     score += 1
                 return score
 
-            scored_sentences = [(score_sentence(s), s) for s in sentences]
+            scored_sentences = [(score_sentence(s), s) for s in long_sentences]
             scored_sentences.sort(reverse=True, key=lambda x: x[0])
 
             if scored_sentences[0][0] > 0:  # If best sentence has positive score
                 return scored_sentences[0][1]
 
-        # 8. Fallback: take first substantial sentence
-        sentences = [s.strip() for s in re.split(r"[.!?]+", response) if len(s.strip()) > 5]
-        if sentences:
-            return sentences[0]
+        # 8. Fallback: take first substantial affirmative sentence
+        substantive_sentences = [s for s in affirmative_sentences if len(s) > 5]
+        if substantive_sentences:
+            return substantive_sentences[0]
 
-        # 9. Last resort: return cleaned response up to first 100 chars
-        return response[:100].strip()
+        # 9. Last resort: return cleaned affirmative text if any exists
+        if affirmative_sentences:
+            return affirmative_sentences[0][:100].strip()
+
+        return ""
 
     def evaluate_answer(self, model_answer: str, ground_truth: str | list[str]) -> tuple[bool, float, dict[str, Any]]:
         extracted_answer = self.extract_answer_from_response(model_answer)
