@@ -67,6 +67,19 @@ def test_parser_factory():
     assert deepseek_parser.verify_equivalence(PARSER_TEST_MESSAGES)
 
 
+def test_parser_factory_deepseek_distill_finetunes():
+    # DeepScaleR / DeepCoder use the DeepSeek-R1-Distill template; on transformers 5 their
+    # tokenizer class is Qwen2Tokenizer and the name has no "distill-qwen".
+    for model in ("agentica-org/DeepScaleR-1.5B-Preview", "agentica-org/DeepCoder-1.5B-Preview"):
+        tokenizer = AutoTokenizer.from_pretrained(model)
+        parser = ChatTemplateParser.get_parser(tokenizer)
+        assert isinstance(parser, DeepseekQwenChatTemplateParser), (model, type(parser).__name__)
+        prompt = parser.parse([{"role": "user", "content": "1+1?"}], add_generation_prompt=True, is_first_msg=True)
+        expected = tokenizer.apply_chat_template([{"role": "user", "content": "1+1?"}], add_generation_prompt=True, tokenize=False)
+        assert prompt == expected + "<think>\n"
+        assert "<|im_start|>" not in prompt
+
+
 def test_parser_with_disable_thinking():
     # Test Qwen parser with thinking disabled
     tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-4B")
