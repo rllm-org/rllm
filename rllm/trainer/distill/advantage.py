@@ -224,9 +224,10 @@ async def compute_step_distill_advantage(
                 content_str=content_str,
             )
 
-    # Pad aligned_teacher_logprobs if needed
+    # Pad aligned_teacher_logprobs with student_logprobs so unscored tail tokens get zero advantage
     if len(aligned_teacher_logprobs) < len(student_logprobs):
-        aligned_teacher_logprobs = list(aligned_teacher_logprobs) + [0.0] * (len(student_logprobs) - len(aligned_teacher_logprobs))
+        pad_start = len(aligned_teacher_logprobs)
+        aligned_teacher_logprobs = list(aligned_teacher_logprobs) + list(student_logprobs[pad_start:])
 
     # Compute advantages using the pure algo function
     # Use -inf/inf as defaults if clip bounds not specified
