@@ -44,11 +44,10 @@ def evaluate(task: Task, episode: Episode) -> EvalOutput:
 
 
 def _parse_bbox(text: str) -> list[float] | None:
-    m = re.search(
-        r"\[?\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*\]?",
-        text,
-    )
-    return [float(m.group(i)) for i in range(1, 5)] if m else None
+    coordinate = r"([+-]?(?:\d+(?:\.\d+)?|\.\d+))"
+    separator = r"(?:\s*,\s*|\s+)"
+    match = re.search(separator.join([coordinate] * 4), text)
+    return [float(value) for value in match.groups()] if match else None
 
 
 def _compute_iou(box_a: list[float], box_b: list[float]) -> float:
