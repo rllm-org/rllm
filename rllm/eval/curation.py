@@ -218,13 +218,21 @@ def _build_groups(runs: list[_RunData], metric: str) -> list[AttemptGroup]:
     """Group every rollout by stable task id, pooling across runs."""
     groups: dict[str, AttemptGroup] = {}
     for run in runs:
+        # A score can survive a missing episode. Recover its task ID from
+        # siblings, but never borrow their transcript or guess between IDs.
+        sibling_ids: dict[int, str | None] = {}
+        for eval_idx, (_, task_id) in run.episodes.items():
+            idx = eval_idx // run.attempts
+            if sibling_ids.setdefault(idx, task_id) != task_id:
+                sibling_ids[idx] = None
+
         for item in run.items:
             # The runner expands task `idx` into `attempts` adjacent rollouts,
             # so the on-disk episode index is idx*attempts + attempt.
             eval_idx = item.idx * run.attempts + item.attempt
             ep = run.episodes.get(eval_idx)
             path = ep[0] if ep else None
-            task_id = ep[1] if ep else None
+            task_id = ep[1] if ep else sibling_ids.get(item.idx)
             key = task_id if task_id is not None else f"{run.run_id}:t{item.idx}"
             ref = _AttemptRef(
                 run_id=run.run_id,
