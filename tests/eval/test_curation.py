@@ -170,6 +170,21 @@ def test_skips_missing_messages(tmp_path):
     assert stats.rows_skipped_no_messages == 1
 
 
+def test_missing_episode_files_still_count_toward_task_filters(tmp_path):
+    # Four scores from tau2-bench airline task 25, with only the third transcript retained.
+    items = [EvalItem(idx=0, attempt=i, reward=reward, is_correct=bool(reward)) for i, reward in enumerate([1.0, 1.0, 1.0, 0.0])]
+    EvalResult.from_items("airline", "gpt-4.1", "llm_agent", items, attempts=4).save(str(tmp_path / "results.json"))
+    episodes = tmp_path / "episodes"
+    episodes.mkdir()
+    ep = _episode("Thank you for your help!", "You’re very welcome!")
+    (episodes / "episode_000002_25.json").write_text(json.dumps(ep))
+
+    rows, stats = curate([tmp_path], CurationConfig(filter_expr="pass@1 == 0.75", select="all"))
+    assert stats.tasks_total == stats.tasks_kept == 1
+    assert stats.rows_skipped_no_messages == 3
+    assert [(r["task_id"], r["attempt"]) for r in rows] == [("25", 2)]
+
+
 def test_unknown_run_dir_raises(tmp_path):
     with pytest.raises(CurationError):
         curate([tmp_path / "does-not-exist"], CurationConfig())
