@@ -72,9 +72,87 @@ from rllm.globals import (
 
 GIT_APPLY_CMDS = [
     "git apply --verbose",
+    "git apply --verbose --3way",
     "git apply --verbose --reject",
-    "patch --batch --fuzz=5 -p1 -i",
+    "patch --batch --forward --fuzz=5 -p1 -i",
 ]
+
+PRE_PATCH_SNAPSHOT_PATH = "/tmp/_rllm_pre_patch.diff"
+
+
+def _snapshot_uncommitted_changes(
+    container,
+    *,
+    workdir: str = DOCKER_WORKDIR,
+    user: str = DOCKER_USER,
+) -> bool:
+    """Save pre-existing tracked diffs so fallback resets preserve setup edits."""
+    check = container.exec_run("git diff --quiet", workdir=workdir, user=user)
+    if check.exit_code == 0:
+        return False
+    saved = container.exec_run(
+        f"sh -c 'git diff > {PRE_PATCH_SNAPSHOT_PATH}'",
+        workdir=workdir,
+        user=user,
+    )
+    return saved.exit_code == 0
+
+
+def _restore_tree_before_retry(
+    container,
+    *,
+    has_snapshot: bool,
+    workdir: str = DOCKER_WORKDIR,
+    user: str = DOCKER_USER,
+) -> None:
+    """Clear partial hunks and .rej files left by a failed patch attempt."""
+    container.exec_run("git checkout -- .", workdir=workdir, user=user)
+    container.exec_run("git clean -fd", workdir=workdir, user=user)
+    if has_snapshot:
+        container.exec_run(
+            f"git apply {PRE_PATCH_SNAPSHOT_PATH}",
+            workdir=workdir,
+            user=user,
+        )
+
+
+def _apply_patch_in_container(
+    container,
+    logger,
+    instance_id: str,
+    *,
+    patch_path: str = DOCKER_PATCH,
+    workdir: str = DOCKER_WORKDIR,
+    user: str = DOCKER_USER,
+) -> None:
+    """Apply a patch using GIT_APPLY_CMDS, resetting the tree between fallbacks."""
+    has_snapshot = _snapshot_uncommitted_changes(container, workdir=workdir, user=user)
+    val = None
+    try:
+        for idx, git_apply_cmd in enumerate(GIT_APPLY_CMDS):
+            val = container.exec_run(f"{git_apply_cmd} {patch_path}", workdir=workdir, user=user)
+            if val.exit_code == 0:
+                logger.info(f"{APPLY_PATCH_PASS}:\n{val.output.decode(UTF8)}")
+                return
+            logger.info(f"Failed to apply patch to container: {git_apply_cmd}")
+            if idx < len(GIT_APPLY_CMDS) - 1:
+                _restore_tree_before_retry(
+                    container,
+                    has_snapshot=has_snapshot,
+                    workdir=workdir,
+                    user=user,
+                )
+    finally:
+        if has_snapshot:
+            container.exec_run(f"rm -f {PRE_PATCH_SNAPSHOT_PATH}", workdir=workdir, user=user)
+
+    output = val.output.decode(UTF8) if val is not None else ""
+    logger.info(f"{APPLY_PATCH_FAIL}:\n{output}")
+    raise EvaluationError(
+        instance_id,
+        f"{APPLY_PATCH_FAIL}:\n{output}",
+        logger,
+    )
 
 
 def run_instance(
@@ -155,23 +233,8 @@ def run_instance(
         logger.info(f"Intermediate patch for {instance_id} written to {patch_file}, now applying to container...")
         copy_to_container(container, patch_file, PurePosixPath(DOCKER_PATCH))
 
-        # Attempt to apply patch to container (TODO: FIX THIS)
-        applied_patch = False
-        for git_apply_cmd in GIT_APPLY_CMDS:
-            val = container.exec_run(f"{git_apply_cmd} {DOCKER_PATCH}", workdir=DOCKER_WORKDIR, user=DOCKER_USER)
-            if val.exit_code == 0:
-                logger.info(f"{APPLY_PATCH_PASS}:\n{val.output.decode(UTF8)}")
-                applied_patch = True
-                break
-            else:
-                logger.info(f"Failed to apply patch to container: {git_apply_cmd}")
-        if not applied_patch:
-            logger.info(f"{APPLY_PATCH_FAIL}:\n{val.output.decode(UTF8)}")
-            raise EvaluationError(
-                instance_id,
-                f"{APPLY_PATCH_FAIL}:\n{val.output.decode(UTF8)}",
-                logger,
-            )
+        # Attempt to apply patch to container with clean tree resets between fallbacks
+        _apply_patch_in_container(container, logger, instance_id)
 
         # Get git diff before running eval script
         git_diff_output_before = container.exec_run("git -c core.fileMode=false diff", workdir=DOCKER_WORKDIR).output.decode(UTF8).strip()
