@@ -208,3 +208,50 @@ class TestRolloutLogProbsPropagation:
         # All standard fields should still be present
         for key in ["input_ids", "attention_mask", "position_ids", "prompts", "responses", "response_mask", "traj_rewards", "step_rewards"]:
             assert key in batch.batch, f"Standard field '{key}' should be present"
+
+
+class TestAttentionMaskWhenPadIsEos:
+    """Many tokenizers use EOS as the pad token (DeepSeek-R1-Distill, DeepScaleR,
+    DeepCoder, Qwen base models, verl's EOS fallback for tokenizers without a pad
+    token). Real EOS tokens must stay visible to the model."""
+
+    EOS = 7
+
+    def test_response_eos_is_attended(self):
+        episode = _make_episode(prompt_ids=[1, 2, 3], completion_ids=[4, 5, self.EOS], logprobs=[-0.1, -0.2, -0.3])
+        engine = _make_mock_rollout_engine(pad_token_id=self.EOS)
+
+        batch = transform_episodes_to_dataproto([episode], engine, max_prompt_length=4, max_response_length=5)
+
+        # prompt: [pad, 1, 2, 3], response: [4, 5, EOS, pad, pad]
+        assert batch.batch["attention_mask"][0].tolist() == [False, True, True, True, True, True, True, False, False]
+        assert batch.batch["position_ids"][0].tolist() == [0, 0, 1, 2, 3, 4, 5, 0, 0]
+        # Every token in the loss must also be attended.
+        response_mask = batch.batch["response_mask"].bool()
+        assert (batch.batch["attention_mask"][:, 4:] | ~response_mask).all()
+
+    def test_eos_inside_merged_multi_turn_row_is_attended(self):
+        """A multi-turn row has EOS in the prompt (earlier turn) and in the middle of the response."""
+        eos = self.EOS
+        out1 = ModelOutput(prompt_ids=[1, eos, 2], completion_ids=[3, eos], logprobs=[-0.1, -0.2])
+        out2 = ModelOutput(prompt_ids=[1, eos, 2, 3, eos, 5], completion_ids=[6, eos], logprobs=[-0.3, -0.4])
+        step1 = Step(prompt_ids=out1.prompt_ids, response_ids=out1.completion_ids, model_output=out1, reward=0.0)
+        step2 = Step(prompt_ids=out2.prompt_ids, response_ids=out2.completion_ids, model_output=out2, reward=1.0)
+        episode = Episode(id="task_0:0", trajectories=[Trajectory(steps=[step1, step2], reward=1.0)], is_correct=True)
+        engine = _make_mock_rollout_engine(pad_token_id=eos)
+
+        batch = transform_episodes_to_dataproto([episode], engine, max_prompt_length=4, max_response_length=6)
+
+        assert batch.batch["responses"][0].tolist() == [3, eos, 5, 6, eos, eos]
+        assert batch.batch["response_mask"][0].tolist() == [1, 1, 0, 1, 1, 0]
+        # prompt: [pad, 1, EOS, 2]; response: 5 real tokens, then one pad
+        assert batch.batch["attention_mask"][0].tolist() == [False, True, True, True] + [True] * 5 + [False]
+
+    def test_truncated_sequences_are_fully_attended(self):
+        episode = _make_episode(prompt_ids=[1, 2, 3, 4, 5], completion_ids=[6, 7, 8, 9], logprobs=[-0.1] * 4)
+        engine = _make_mock_rollout_engine(pad_token_id=0)
+
+        batch = transform_episodes_to_dataproto([episode], engine, max_prompt_length=3, max_response_length=2)
+
+        assert batch.batch["input_ids"][0].tolist() == [3, 4, 5, 6, 7]
+        assert batch.batch["attention_mask"][0].all()
