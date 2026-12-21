@@ -115,3 +115,35 @@ def test_qwen3_5_chat_template_parser():
     assert isinstance(parser, QwenChatTemplateParser)
     assert parser.generation_prompt
     assert parser.verify_equivalence(PARSER_TEST_MESSAGES)
+
+
+def test_deepseek_qwen_parser_keeps_tool_calls_in_history():
+    tokenizer = AutoTokenizer.from_pretrained("deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B")
+    parser = DeepseekQwenChatTemplateParser(tokenizer)
+    tp = parser.tool_parser
+    call = f'{tp.tool_calls_begin}\n{tp.tool_call_begin}function{tp.tool_sep}calculator\n```json\n{{"expr": "123*456"}}\n```\n{tp.tool_call_end}\n{tp.tool_calls_end}'
+    eos = tokenizer.eos_token
+
+    # Round trip: the engine parses the completion, then renders it as history on the next turn.
+    completion = "Need to multiply.\n</think>\n\nLet me compute.\n" + call + eos
+    parsed = parser.parse_completion(tokenizer.encode(completion, add_special_tokens=False))
+    assert parsed["content"] == "Let me compute."
+    message = {"role": "assistant", **parsed}
+
+    # Default (accumulate_reasoning=False): reasoning is dropped, the tool call is not.
+    assert parser.parse_assistant(message) == "<｜Assistant｜>Let me compute.\n" + call + eos
+    assert parser.parse_assistant(message, accumulate_reasoning=True) == "<｜Assistant｜><think>\nNeed to multiply.\n</think>\n\nLet me compute.\n" + call + eos
+    # Tool call without reasoning, with and without accumulation.
+    no_reasoning = {"role": "assistant", "content": "", "tool_calls": parsed["tool_calls"]}
+    assert parser.parse_assistant(no_reasoning) == "<｜Assistant｜>" + call + eos
+    assert parser.parse_assistant(no_reasoning, accumulate_reasoning=True) == "<｜Assistant｜><think>\n" + call + eos
+
+
+def test_deepseek_qwen_parser_assistant_without_tool_calls_unchanged():
+    tokenizer = AutoTokenizer.from_pretrained("deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B")
+    parser = DeepseekQwenChatTemplateParser(tokenizer)
+    eos = tokenizer.eos_token
+    message = {"role": "assistant", "content": "The answer is 5.", "reasoning": "2+3"}
+    assert parser.parse_assistant(message) == "<｜Assistant｜>The answer is 5." + eos
+    assert parser.parse_assistant(message, accumulate_reasoning=True) == "<｜Assistant｜><think>\n2+3\n</think>\n\nThe answer is 5." + eos
+    assert parser.parse_assistant({"role": "assistant", "content": "5"}, accumulate_reasoning=True) == "<｜Assistant｜><think>\n5" + eos
