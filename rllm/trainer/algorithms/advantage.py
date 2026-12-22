@@ -140,8 +140,8 @@ def _collect_precomputed_advantages(group: TrajectoryGroup, group_role: str) -> 
     """Collect pre-computed per-token advantages from all steps.
 
     Called when use_precomputed_advantage is True. Steps with None or length-mismatched
-    advantages are defaulted to zero lists. Raises if step.advantage is a scalar float
-    (pre-computed advantages must be per-token lists).
+    advantages are defaulted to zero lists. Scalar numeric values are broadcast across
+    ``step.response_ids``.
     """
     flattened_advantages = []
     steps_missing = 0
@@ -150,8 +150,11 @@ def _collect_precomputed_advantages(group: TrajectoryGroup, group_role: str) -> 
     for traj in group.trajectories:
         for step in traj.steps:
             total_steps += 1
-            if isinstance(step.advantage, float):
-                step.advantage = [step.advantage] * len(step.response_ids)
+            if step.advantage is None:
+                step.advantage = [0.0] * len(step.response_ids)
+                steps_missing += 1
+            elif not isinstance(step.advantage, bool) and isinstance(step.advantage, int | float | np.integer | np.floating):
+                step.advantage = [float(step.advantage)] * len(step.response_ids)
             elif isinstance(step.advantage, list):
                 if len(step.advantage) != len(step.response_ids):
                     logger.warning(f"[group={group_role}] Step has advantage length {len(step.advantage)} but response_ids length {len(step.response_ids)}. Defaulting to zeros.")
@@ -241,6 +244,8 @@ def collect_reward_and_advantage_from_trajectory_groups(
 
     if collect_advantage:
         for group_role, advantages in advantages_by_role.items():
+            if not advantages:
+                continue
             final_metrics[f"advantage/{group_role}/mean"] = np.mean(advantages)
             final_metrics[f"advantage/{group_role}/std"] = np.std(advantages)
             final_metrics[f"advantage/{group_role}/max"] = np.max(advantages)
