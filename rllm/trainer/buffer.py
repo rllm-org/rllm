@@ -122,8 +122,8 @@ class TrajectoryGroupBuffer:
 
     async def _offload_episode(self, task_id: str, episode: Episode) -> str:
         """Serialize episode to disk, return file path."""
-        idx = len(self._pending.get(task_id, []))
-        path = os.path.join(self._episode_offload_dir, f"{task_id}_{idx}.pkl")
+        fd, path = tempfile.mkstemp(dir=self._episode_offload_dir, suffix=".pkl")
+        os.close(fd)
         await asyncio.to_thread(self._pickle_dump, path, episode)
         return path
 
