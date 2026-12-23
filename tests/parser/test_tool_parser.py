@@ -1,5 +1,8 @@
+from unittest.mock import Mock
+
 import pytest
 
+from rllm.experimental.fully_async.message_utils import parse_response
 from rllm.parser import QwenToolParser, R1ToolParser
 from rllm.tools.tool_base import ToolCall
 
@@ -171,3 +174,16 @@ class TestR1ToolParser:
         """
         result = parser.parse(response)
         assert len(result) == 0
+
+
+@pytest.mark.parametrize("prefix, suffix", [("", ""), ("Before ", " after")])
+def test_parse_response_removes_empty_r1_tool_wrappers(prefix, suffix):
+    parser = R1ToolParser()
+    call = f'{parser.tool_call_begin}function{parser.tool_sep}lookup\n```json\n{{"id": 42}}\n```\n{parser.tool_call_end}'
+    tokenizer = Mock()
+    tokenizer.decode.return_value = f"{prefix}{parser.tool_calls_begin}\n{call}\n{parser.tool_calls_end}{suffix}"
+
+    message = parse_response(tokenizer, parser, [1], skip_special_tokens=False)
+
+    assert message["content"] == prefix + suffix
+    assert message["tool_calls"][0]["function"] == {"name": "lookup", "arguments": '{"id": 42}'}
