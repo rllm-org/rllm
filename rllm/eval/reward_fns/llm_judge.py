@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
-import re
+import os
 
 from rllm.eval.reward_fns._helpers import extract_answer_text
 from rllm.eval.types import EvalOutput, Signal
@@ -57,8 +57,8 @@ def evaluate(task: Task, episode: Episode) -> EvalOutput:
             metadata={"reason": "no_rubric_available"},
         )
 
-    judge_model = task.metadata.get("judge_model")
-    judge_base_url = task.metadata.get("judge_base_url")
+    judge_model = task.metadata.get("judge_model") or os.environ.get("RLLM_JUDGE_MODEL")
+    judge_base_url = task.metadata.get("judge_base_url") or os.environ.get("RLLM_JUDGE_BASE_URL")
     score = _call_judge(conv_text, rubric, judge_model, judge_base_url)
 
     if score is not None:
@@ -98,9 +98,9 @@ def _call_judge(conversation: str, rubric: str, judge_model: str | None, judge_b
         )
         result_text = response.choices[0].message.content or ""
         try:
-            m = re.search(r"\{[^}]+\}", result_text)
-            if m:
-                result = json.loads(m.group())
+            start = result_text.find("{")
+            if start != -1:
+                result, _ = json.JSONDecoder(strict=False).raw_decode(result_text, start)
                 return float(result.get("score", 0))
         except (json.JSONDecodeError, ValueError, KeyError):
             pass

@@ -83,7 +83,7 @@ The `RLLM_*` knobs that are read inside Ray workers (the `TaskRunner` actor) inc
 A few `RLLM_*` vars are read on the **driver / CLI side**, not inside Ray training workers:
 
 - `RLLM_EVAL_PROXY_NUM_RETRIES`, `RLLM_EVAL_PROXY_STARTUP_TIMEOUT_S` (litellm proxy)
-- `RLLM_JUDGE_MODEL` / `RLLM_JUDGE_BASE_URL` (LLM-equality judge)
+- `RLLM_JUDGE_MODEL` / `RLLM_JUDGE_BASE_URL` (LLM-equality and rubric judges)
 - `RLLM_UI_URL` / `RLLM_API_KEY` (CLI login / tracking)
 
 The eval path does not go through `ray.init()`, so for evaluation these are simply read in the CLI process.

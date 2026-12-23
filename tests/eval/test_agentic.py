@@ -9,6 +9,9 @@ legacy dict-call form used by these tests.
 from __future__ import annotations
 
 import json
+from unittest.mock import patch
+
+import pytest
 
 from rllm.eval.evaluator_loader import load_evaluator
 from rllm.eval.reward_fns.bfcl import _compare_function_calls
@@ -145,3 +148,21 @@ class TestLLMJudgeEvaluator:
         result = evaluator.evaluate(task, ep)
         # Falls back since no judge available
         assert result.metadata.get("reason") == "judge_unavailable_fallback"
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            '{"score": 0, "reasoning": "it returned {} instead"}',
+            '{"score": 0, "reasoning": "says \\\\frac{1}{2}, not \\\\frac{1}{3}"}',
+            '```json\n{"score": 0, "reasoning": "line one\nline two"}\n```',
+        ],
+    )
+    def test_failing_verdict_is_kept(self, reply, monkeypatch):
+        monkeypatch.setenv("RLLM_JUDGE_BASE_URL", "http://localhost")
+        evaluator = load_evaluator("llm_judge_reward_fn")
+        task = {"question": "Which city?", "rubric": "Must name Paris."}
+        with patch("openai.OpenAI", create=True) as client:
+            client.return_value.chat.completions.create.return_value.choices[0].message.content = reply
+            result = evaluator.evaluate(task, Episode(artifacts={"answer": "London"}))
+        assert result.reward == 0.0
+        assert result.is_correct is False
