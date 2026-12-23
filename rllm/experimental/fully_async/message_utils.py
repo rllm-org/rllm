@@ -47,6 +47,11 @@ def parse_response(tokenizer, parser, response_ids: list[int], skip_special_toke
         pattern = re.compile(re.escape(parser.tool_call_begin) + r".*?" + re.escape(parser.tool_call_end), re.DOTALL)
         content = pattern.sub("", content).strip()
 
+    # R1 encloses the individual calls in a second pair of delimiters.
+    if tool_calls and hasattr(parser, "tool_calls_begin") and hasattr(parser, "tool_calls_end"):
+        empty_group = re.escape(parser.tool_calls_begin) + r"\s*" + re.escape(parser.tool_calls_end)
+        content = re.sub(empty_group, "", content).strip()
+
     message = {"role": "assistant", "content": content}
     if tool_calls:
         message["tool_calls"] = tool_calls
