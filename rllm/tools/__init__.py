@@ -5,6 +5,7 @@ from rllm.tools.registry import ToolRegistry
 from rllm.tools.web_tools import (
     FirecrawlTool,
     GoogleSearchTool,
+    SearchApiSearchTool,
     TavilyExtractTool,
     TavilySearchTool,
 )
@@ -13,6 +14,7 @@ from rllm.tools.web_tools import (
 DEFAULT_TOOLS = {
     "python": PythonInterpreter,
     "google_search": GoogleSearchTool,
+    "searchapi-search": SearchApiSearchTool,
     "firecrawl": FirecrawlTool,
     "tavily-extract": TavilyExtractTool,
     "tavily-search": TavilySearchTool,
@@ -22,4 +24,4 @@ DEFAULT_TOOLS = {
 tool_registry = ToolRegistry()
 tool_registry.register_all(DEFAULT_TOOLS)
 
-__all__ = ["PythonInterpreter", "GoogleSearchTool", "FirecrawlTool", "TavilyExtractTool", "TavilySearchTool", "ToolRegistry", "tool_registry"]
+__all__ = ["PythonInterpreter", "GoogleSearchTool", "FirecrawlTool", "SearchApiSearchTool", "TavilyExtractTool", "TavilySearchTool", "ToolRegistry", "tool_registry"]
