@@ -11,7 +11,12 @@ GOOGLE_SEARCH_ENDPOINT = "https://customsearch.googleapis.com/customsearch/v1"
 
 
 class GoogleSearchTool(Tool):
-    """A tool for searching google."""
+    """
+    A tool for searching google.
+
+    Google shuts down the Custom Search JSON API behind this tool on January 1, 2027, and it is closed to new customers:
+    https://developers.google.com/custom-search/v1/overview
+    """
 
     NAME = "google_search"
     DESCRIPTION = f"Search a query using the Google search engine, returning the top {REFERENCE_COUNT} results along with a short snippet about their contents"
