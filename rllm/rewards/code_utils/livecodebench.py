@@ -11,7 +11,7 @@ import time
 
 # used for debugging to time steps
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 from enum import Enum
 from io import StringIO
 
@@ -176,7 +176,7 @@ def compile_code(code: str, timeout: int):
 def convert_line_to_decimals(line: str) -> tuple[bool, list[Decimal]]:
     try:
         decimal_line = [Decimal(elem) for elem in line.split()]
-    except (ValueError, TypeError):
+    except (DecimalException, ValueError, TypeError):
         return False, []
     return True, decimal_line
 

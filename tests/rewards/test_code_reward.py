@@ -347,6 +347,38 @@ class Solution:
         output = reward(task_info, model_response)
         assert output.is_correct
 
+    def test_livecodebench_non_numeric_wrong_answer(self):
+        """Non-numeric output mismatches should return wrong-answer (-2) instead of crashing Decimal conversion."""
+        from rllm.rewards.code_reward import lcb_check_correctness_v2
+        from rllm.rewards.code_utils.livecodebench import convert_line_to_decimals, grade_stdio
+
+        assert convert_line_to_decimals("NO") == (False, [])
+        assert convert_line_to_decimals("YES 123") == (False, [])
+        ok, values = convert_line_to_decimals("1.5 -2")
+        assert ok and len(values) == 2
+
+        code = 'x = input().strip()\nprint("YES" if x == "1" else "NO")\n'
+        results, meta = grade_stdio(
+            code=code,
+            all_inputs=["1\n", "2\n"],
+            all_outputs=["YES\n", "YES\n"],
+            timeout=6,
+        )
+        assert results == [True, -2]
+        assert meta["error_code"] == -2
+        assert meta["output"] == "NO\n"
+        assert meta["expected"] == "YES\n"
+
+        sample = [
+            {"input": "1\n", "output": "YES\n", "testtype": "stdin"},
+            {"input": "2\n", "output": "YES\n", "testtype": "stdin"},
+        ]
+        passed, details = lcb_check_correctness_v2(sample, code, timeout=6)
+        assert not passed
+        assert details["passed_tests"] == 1
+        assert details["total_tests"] == 2
+        assert "Wrong answer" in details["test_results"][1]["error_message"]
+
     @pytest.mark.skip(reason="LeetCode tests may have execution environment dependencies")
     def test_reward_leetcode(self):
         """
