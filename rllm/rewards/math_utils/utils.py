@@ -182,6 +182,20 @@ BAD_REGEXES = [r"\^[0-9]+\^", r"\^[0-9][0-9]+"]
 TUPLE_CHARS = "()[]"
 
 
+_safe_sympy_global_dict: dict | None = None
+
+
+def _get_safe_sympy_global_dict() -> dict:
+    global _safe_sympy_global_dict
+    if _safe_sympy_global_dict is None:
+        global_dict = {"__builtins__": {}}
+        for name in dir(sympy):
+            if not name.startswith("_"):
+                global_dict[name] = getattr(sympy, name)
+        _safe_sympy_global_dict = global_dict
+    return _safe_sympy_global_dict
+
+
 def _sympy_parse(expr: str):
     """Parses an expression with sympy."""
     _check_rewards_deps()
@@ -189,6 +203,7 @@ def _sympy_parse(expr: str):
     return sympy_parser.parse_expr(
         py_expr,
         transformations=(sympy_parser.standard_transformations + (sympy_parser.implicit_multiplication_application,)),
+        global_dict=_get_safe_sympy_global_dict(),
     )
 
 
@@ -349,6 +364,12 @@ def count_unknown_letters_in_expr(expr: str):
 def should_allow_eval(expr: str):
     # we don't want to try parsing unknown text or functions of more than two variables
     if count_unknown_letters_in_expr(expr) > 2:
+        return False
+
+    # str.isalpha() misses characters that NFKC folds into ASCII letters in identifiers
+    # (U+2170-217F small roman numerals); attribute access, subscripts, string literals,
+    # and backslashes let a small expression rebuild arbitrary code for parse_expr's eval.
+    if not expr.isascii() or re.search(r"[_\[\]'\"\\]|\.\s*[A-Za-z]", expr):
         return False
 
     for bad_string in BAD_SUBSTRINGS:
