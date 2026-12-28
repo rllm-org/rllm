@@ -99,6 +99,54 @@ class TaskHooks(Protocol):
     def setup(self, task: Task, agent_flow: AgentFlow, uid: str) -> TaskContext: ...
 
 
+def _message_texts(messages: list[dict]) -> list[tuple]:
+    return [(m.get("role"), m.get("content") or "") for m in messages]
+
+
+def _align_traces_to_agent_steps(agent_steps: list[Step], trace_steps: list[Step]) -> list[Step]:
+    """Reorder ``trace_steps`` so entry ``i`` is the LLM call behind ``agent_steps[i]``.
+
+    Traces are stored in completion order. A flow that issues LLM calls
+    concurrently lists its Steps in call order, so the two orders can differ.
+    Steps claim traces in rounds, most certain evidence first:
+
+    1. same prompt and same response text;
+    2. same response text, for steps that did not record a prompt;
+    3. same prompt (e.g. a tool call, or a response the agent rewrote);
+    4. whatever is left, chronologically.
+
+    Within a round a step prefers the trace at its own position, so flows that
+    are already in order are left alone. Unclaimed traces are kept at the end.
+    """
+
+    def _same_text(agent_step: Step, trace_step: Step) -> bool:
+        text = (agent_step.model_response or "").strip()
+        return bool(text) and text == trace_step.model_response.strip()
+
+    def _same_prompt(agent_step: Step, trace_step: Step) -> bool:
+        # Agents may record the messages with or without the assistant reply.
+        messages = _message_texts(agent_step.chat_completions)
+        return bool(messages) and _message_texts(trace_step.chat_completions[:-1]) in (messages, messages[:-1])
+
+    rounds = (
+        lambda a, t: _same_prompt(a, t) and _same_text(a, t),
+        lambda a, t: not a.chat_completions and _same_text(a, t),
+        _same_prompt,
+        lambda a, t: True,
+    )
+    remaining = dict(enumerate(trace_steps))
+    claimed: dict[int, Step] = {}
+    for matches in rounds:
+        for pos, agent_step in enumerate(agent_steps):
+            if pos in claimed:
+                continue
+            candidates = [i for i, trace_step in remaining.items() if matches(agent_step, trace_step)]
+            if candidates:
+                claimed[pos] = remaining.pop(pos if pos in candidates else candidates[0])
+
+    return [claimed[pos] for pos in range(len(agent_steps))] + list(remaining.values())
+
+
 def enrich_episode_with_traces(
     episode: Episode,
     traces: list[TraceRecord],
@@ -109,11 +157,12 @@ def enrich_episode_with_traces(
 ) -> Episode:
     """Merge gateway traces into agent's lightweight Episode.
 
-    Matching strategy (positional):
+    Matching strategy:
 
-    - Traces are ordered chronologically.
-    - Walk through trajectories in order, match each step to the next trace
-      by position.
+    - Traces are ordered by completion time, which is not the agent's step
+      order when LLM calls run concurrently, so they are first reordered to
+      the agent's steps (see :func:`_align_traces_to_agent_steps`).
+    - Walk through trajectories in order, match each step to the next trace.
     - Create training Steps from traces, preserve rewards/done flags from
       agent Steps.
 
@@ -182,6 +231,10 @@ def enrich_episode_with_traces(
     if traces_short or token_ids_missing:
         raise EnrichMismatchError(f"[{uid}] enrich mismatch: traces={len(training_steps)} agent_steps={n_agent_steps} empty_prompt_ids={empty_prompt} empty_completion_ids={empty_compl}")
 
+    if agent_populates_steps:
+        agent_steps = [step for traj in episode.trajectories for step in traj.steps]
+        training_steps = _align_traces_to_agent_steps(agent_steps, training_steps)
+
     # Build enriched trajectories
     enriched_trajectories: list[Trajectory] = []
     trace_idx = 0
@@ -190,7 +243,7 @@ def enrich_episode_with_traces(
         traj_steps: list[Step] = []
 
         if traj.steps:
-            # Match agent steps to traces positionally. The validation above
+            # training_steps is already in agent-step order. The validation above
             # guarantees trace_idx < len(training_steps) for every agent_step
             # when agent_populates_steps is True.
             for agent_step in traj.steps:
