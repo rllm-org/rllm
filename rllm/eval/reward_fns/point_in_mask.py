@@ -57,8 +57,10 @@ def _check_point_in_mask(point: tuple[float, float], mask_data) -> bool:
     img = img.convert("L")
     x, y = point
     w, h = img.size
-    px = int(x * w / 1000) if x > 1 else int(x * w)
-    py = int(y * h / 1000) if y > 1 else int(y * h)
+    # A point uses a single scale, even near an edge (e.g. (1, 500)).
+    scale = 1000 if x > 1 or y > 1 else 1
+    px = int(x * w / scale)
+    py = int(y * h / scale)
     px = max(0, min(px, w - 1))
     py = max(0, min(py, h - 1))
     return img.getpixel((px, py)) > 127
