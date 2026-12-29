@@ -85,6 +85,13 @@ class TestRewardSearchFnHelpers:
         """Exact match is computed on the normalized forms."""
         assert reward.exact_match_score("Paris.", "paris") is True
 
+    @pytest.mark.parametrize("prediction, reference", [("", "A"), ("the", "  "), (" ", "")])
+    def test_exact_match_requires_nonblank_text(self, reward, prediction, reference):
+        assert reward.exact_match_score(prediction, reference) is False
+
+    def test_exact_match_keeps_literal_article(self, reward):
+        assert reward.exact_match_score("A", "a") is True
+
     def test_extract_boxed_answer(self, reward):
         assert reward.extract_answer_from_response(r"The capital is \boxed{Paris}") == "Paris"
 
@@ -129,6 +136,14 @@ class TestRewardSearchFnCall:
         assert output.is_correct is True
         assert output.reward == 1.0
         assert output.metadata["evaluation_method"] == "exact_match"
+
+    @pytest.mark.parametrize("action", ["<think>still searching</think>", r"\boxed{}"])
+    def test_empty_extracted_answer_cannot_match_blank_alias(self, reward, action):
+        output = reward(RewardInput(task_info={"ground_truth": ["Paris", ""]}, action=action))
+        assert output.is_correct is False
+        assert output.reward == 0.0
+        assert output.metadata["exact_match"] is False
+        assert output.metadata["f1_score"] == 0.0
 
     def test_answer_key_used_when_ground_truth_absent(self, reward):
         """The ``answer`` key is honored as a fallback for ``ground_truth``."""

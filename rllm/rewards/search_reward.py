@@ -53,6 +53,9 @@ class RewardSearchFn:
 
     def exact_match_score(self, prediction: str, ground_truth: str) -> bool:
         """Calculate exact match score"""
+        # Check before normalization, which can erase a literal answer such as "A".
+        if not prediction.strip() or not ground_truth.strip():
+            return False
         return self.normalize_answer(prediction) == self.normalize_answer(ground_truth)
 
     def extract_answer_from_response(self, response: str) -> str:
