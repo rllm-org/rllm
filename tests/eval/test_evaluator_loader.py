@@ -82,6 +82,37 @@ class TestLoadEvaluator:
         assert out.reward == 1.0
         assert out.is_correct is True
 
+    def test_function_evaluator_positional_fallback_custom_param_names(self):
+        from rllm.eval.evaluator_loader import _FunctionEvaluator
+        from rllm.types import Step, Trajectory
+
+        def score_pair(item, ep):
+            return 1.0 if ep.trajectories[-1].output == item.metadata["expected"] else 0.0
+
+        def score_single(item):
+            return 1.0 if item.metadata["expected"] == "ok" else 0.0
+
+        ep = Episode(
+            id="t",
+            task="",
+            trajectories=[
+                Trajectory(
+                    uid="t",
+                    name="f",
+                    task="",
+                    steps=[Step(id="s0", input="", output="ok")],
+                    output="ok",
+                )
+            ],
+        )
+        out_pair = _FunctionEvaluator(score_pair).evaluate({"expected": "ok"}, ep)
+        assert out_pair.reward == 1.0
+        assert out_pair.is_correct is True
+
+        out_single = _FunctionEvaluator(score_single).evaluate({"expected": "ok"}, ep)
+        assert out_single.reward == 1.0
+        assert out_single.is_correct is True
+
 
 class TestResolveEvaluatorFromCatalog:
     def test_resolve_gsm8k(self):
