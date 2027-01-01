@@ -1,4 +1,4 @@
-"""Fly Sprites 2 sandboxes. A snapshot owns one source Sprite, never a rollout."""
+"""Fly Sprites sandboxes. A snapshot owns one source Sprite, never a rollout."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ try:
     from sprites import SpritesClient
     from sprites.exceptions import APIError, NotFoundError
 except ImportError as exc:
-    raise ImportError("Install rllm[sprites] to use the Sprites 2 sandbox backend") from exc
+    raise ImportError("Install rllm[sprites] to use the Sprites sandbox backend") from exc
 
 logger = logging.getLogger(__name__)
 _CHECKPOINT = "prepared"
@@ -28,7 +28,7 @@ _CHECKPOINT = "prepared"
 def _client() -> SpritesClient:
     token = os.getenv("SPRITE_TOKEN") or os.getenv("SPRITES_TOKEN")
     if not token:
-        raise RuntimeError("Set SPRITE_TOKEN or SPRITES_TOKEN for a Sprites 2 organization")
+        raise RuntimeError("Set SPRITE_TOKEN or SPRITES_TOKEN to your organization's Sprites token")
     return SpritesClient(token)
 
 
@@ -76,7 +76,7 @@ class SpritesSandbox:
                 self._sprite = self._client.sprite(self.name)
                 if response.json().get("backend") != "sprites_2":
                     self._sprite.destroy()
-                    raise RuntimeError("The sprites backend requires a Sprites 2 organization")
+                    raise RuntimeError("Your organization's Sprite runtime does not support this sandbox backend")
         except BaseException as exc:
             # An interrupted response may follow a successful allocation. Check
             # the unique request name, never retry or delete on a name conflict.
