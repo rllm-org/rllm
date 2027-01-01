@@ -48,6 +48,10 @@ rllm = "rllm.cli.main:cli"
 
 [project.optional-dependencies]
 
+sprites = [
+    "sprites-py>=0.10.0",
+]
+
 rewards = [
     "sympy",
     "pylatexenc",

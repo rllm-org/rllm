@@ -12,6 +12,7 @@ A *sandbox* is the isolated environment a harness runs inside. Every sandboxed t
 | `docker` | local Docker daemon | development; small eval runs; you have a GPU box with Docker |
 | `local` | host process (no isolation) | smoke tests; environments that don't need isolation |
 | `daytona` | Daytona cloud | hosted execution without managing a Docker host |
+| `sprites` | Fly Sprites 2 | independent rollouts forked from a shared checkpoint |
 | `modal` | Modal cloud | training-scale eval and rollouts (best concurrency, snapshot support, pay-per-use) |
 
 Pick one with `--sandbox-backend`, or let the dataset declare its preferred backend in `dataset.toml`:
@@ -22,6 +23,26 @@ default_sandbox = "modal"
 ```
 
 The flag wins over the dataset declaration; the dataset declaration wins over the harness class default. If neither is set, you'll be prompted.
+
+## Run on Fly Sprites 2
+
+Install `uv pip install -e '.[sprites]'` from the rLLM checkout. Set `SPRITE_TOKEN` (or `SPRITES_TOKEN`) for a Sprites 2 organization on each worker. Keep the token on the host. Use `--sandbox-backend sprites` with rLLM's native harnesses, including `bash`, `oracle`, and `terminus2`. This option does not register a backend in Harbor's own runner.
+
+The `sprites` extra installs `sprites-py>=0.10.0` for named checkpoints and `Sprite.fork()`.
+
+Run `rllm setup` and install `cloudflared` first. The CLI starts a public tunnel to the model gateway for remote backends, even with `oracle`. From a checkout of Terminal-Bench 2, try one task with the reference solution before training:
+
+```bash
+rllm snapshot create ./cancel-async-tasks --sandbox-backend sprites
+rllm eval ./cancel-async-tasks --agent oracle --sandbox-backend sprites
+rllm train ./cancel-async-tasks --agent bash --sandbox-backend sprites --sandbox-concurrency 2 --group-size 2 --batch-size 1
+```
+
+Training still needs a configured training provider. For an agent with an install script, pass the same `--agent` to `snapshot create` to bake the install. Use a public Linux amd64 image with an explicit non-latest tag or digest, Bash and GNU tar. Switching users requires `runuser` and an existing account. Like other remote backends, rLLM replays Dockerfile `RUN` commands; put files needed by `COPY` or `ADD` in the image.
+
+Each snapshot keeps a billable source Sprite. Each rollout gets a separate fork and deletes it after grading. Sprites limits forks to 30 per minute per source, and organization limits also apply. Start with small groups and low concurrency. Expiry only disables reuse. Run `rllm snapshot list --sandbox-backend sprites` and `rllm snapshot destroy GROUP_ID` to release the source after its last group.
+
+If rLLM can't delete a replaced source, it saves the reference locally. Run `rllm snapshot sync --sandbox-backend sprites` to retry cleanup. Training and evaluation never retry these deletions.
 
 ## When you need a sandbox
 
@@ -41,7 +62,7 @@ rllm snapshot create terminal-bench-2 --backend modal
 rllm eval terminal-bench-2 --sandbox-backend modal
 ```
 
-Snapshots are backend-specific (Modal and Daytona support them; Docker and local always take the cold path). They're built and destroyed only by `rllm snapshot`, never by an eval or training run. Concurrency is `RLLM_SNAPSHOT_BUILD_WORKERS` (default 4) — bump to 10+ for benchmarks with many environments.
+Snapshots are backend-specific (Modal, Daytona and Sprites support them; Docker and local always take the cold path). They're built and destroyed only by `rllm snapshot`, never by an eval or training run. Concurrency is `RLLM_SNAPSHOT_BUILD_WORKERS` (default 4) — bump to 10+ for benchmarks with many environments.
 
 ## Warm queue (training-time)
 

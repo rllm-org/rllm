@@ -145,8 +145,8 @@ def snapshot():
     "--sandbox-backend",
     "sandbox_backend",
     required=True,
-    type=click.Choice(["modal", "daytona"], case_sensitive=False),
-    help="Backend to build snapshots on (only modal/daytona have snapshots).",
+    type=click.Choice(["modal", "daytona", "sprites"], case_sensitive=False),
+    help="Backend to build snapshots on.",
 )
 @click.option("--agent", "agent_name", default=None, help="Agent scaffold; its CLI install (if any) is baked into the snapshots.")
 @click.option("--split", default=None, help="Dataset split (default: from catalog eval_split).")
@@ -175,6 +175,7 @@ def create_snapshots(benchmark: str, sandbox_backend: str, agent_name: str | Non
     baked = f" (baking [val]{agent_name}[/] install)" if install else ""
     console.print(f"\n  Building [val]{len(by_key)}[/] snapshot(s) from [val]{len(tasks)}[/] task(s) on [val]{sandbox_backend}[/]{baked}\n")
     registry = SnapshotRegistry.load()
+    new_sources: list[str] = []
 
     def _build(item: tuple[str, object]) -> tuple[str, str | None, str, str | None, float]:
         key, task = item
@@ -183,26 +184,34 @@ def create_snapshots(benchmark: str, sandbox_backend: str, agent_name: str | Non
         try:
             prior_ref = registry.lookup_env(key, sandbox_backend)  # a live local ref to reuse when not forced
             ref = build_snapshot(sandbox_backend, task, key, prior_ref, force=force, install_script=install)
+            if sandbox_backend == "sprites" and ref and ref != prior_ref:
+                # Track in the worker: interrupted pool.map may never yield this result.
+                new_sources.append(ref)
             reused = ref is not None and not force and prior_ref == ref
             status = "reused" if reused else "ok" if ref is not None else "no-snapshot"
         except Exception as e:  # noqa: BLE001
             ref, status, err = None, "failed", str(e)
         return key, ref, status, err, time.monotonic() - t0
 
-    with ThreadPoolExecutor(max_workers=min(_MAX_BUILD_WORKERS, len(by_key))) as pool:
-        results = {key: (ref, status, err, elapsed) for key, ref, status, err, elapsed in pool.map(_build, by_key.items())}
+    try:
+        with ThreadPoolExecutor(max_workers=min(_MAX_BUILD_WORKERS, len(by_key))) as pool:
+            results = {key: (ref, status, err, elapsed) for key, ref, status, err, elapsed in pool.map(_build, by_key.items())}
 
-    # the group's tasks: the exact sliced tasks whose env actually built
-    built_tasks = []
-    for task in tasks:
-        key = env_key_for(task, sandbox_backend, install)
-        ref = results.get(key, (None,))[0]
-        if ref is not None:
-            built_tasks.append({"id": task.id, "env_key": key, "ref": ref, "base_image": _resolve_image(task, sandbox_backend)})
+        # the group's tasks: the exact sliced tasks whose env actually built
+        built_tasks = []
+        for task in tasks:
+            key = env_key_for(task, sandbox_backend, install)
+            ref = results.get(key, (None,))[0]
+            if ref is not None:
+                built_tasks.append({"id": task.id, "env_key": key, "ref": ref, "base_image": _resolve_image(task, sandbox_backend)})
 
-    group_id = None
-    if built_tasks:
-        group_id = registry.record_group(benchmark, sandbox_backend, _slice_spec(max_examples, task_indices), built_tasks, ttl_hours=ttl_hours, force=force)
+        group_id = None
+        if built_tasks:
+            group_id = registry.record_group(benchmark, sandbox_backend, _slice_spec(max_examples, task_indices), built_tasks, ttl_hours=ttl_hours, force=force)
+    finally:
+        if sandbox_backend == "sprites":
+            for ref in registry.cleanup_sprites(tuple(new_sources)):
+                console.print(f"  [warning]Could not remove {ref}. Retry with rllm snapshot sync --sandbox-backend sprites.[/]")
 
     table = Table(box=None, padding=(0, 2))
     table.add_column("env_key", style="key")
@@ -218,7 +227,7 @@ def create_snapshots(benchmark: str, sandbox_backend: str, agent_name: str | Non
 
 
 @snapshot.command("list")
-@click.option("--sandbox-backend", "sandbox_backend", default=None, type=click.Choice(["modal", "daytona"], case_sensitive=False), help="Filter to one backend.")
+@click.option("--sandbox-backend", "sandbox_backend", default=None, type=click.Choice(["modal", "daytona", "sprites"], case_sensitive=False), help="Filter to one backend.")
 @click.option("--verbose", is_flag=True, help="Also expand each group to one row per env_key.")
 def list_snapshots(sandbox_backend: str | None, verbose: bool):
     """List snapshot groups (one row per create invocation)."""
@@ -372,14 +381,18 @@ def renew_snapshot(group_id: str, ttl_hours: float):
     "--sandbox-backend",
     "sandbox_backend",
     required=True,
-    type=click.Choice(["modal", "daytona"], case_sensitive=False),
+    type=click.Choice(["modal", "daytona", "sprites"], case_sensitive=False),
     help="Backend to reconcile local records against.",
 )
 def sync_snapshots(sandbox_backend: str):
     """Reconcile local records against the backend — drop only verified-absent envs."""
     from rllm.sandbox.snapshot import SnapshotRegistry
 
-    result = SnapshotRegistry.load().sync(sandbox_backend)
+    registry = SnapshotRegistry.load()
+    result = registry.sync(sandbox_backend)
+    if sandbox_backend == "sprites":
+        for ref in registry.cleanup_sprites():
+            console.print(f"  [warning]Could not remove {ref}. Retained for the next sync.[/]")
     pruned = result["pruned"]
     if pruned:
         console.print(f"  [success]Pruned[/] {len(pruned)} absent env(s) on {sandbox_backend}: [dim]{', '.join(pruned)}[/]")

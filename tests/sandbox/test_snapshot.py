@@ -268,6 +268,15 @@ def test_env_ttl_lifecycle_reuse_keeps_force_refreshes(monkeypatch, tmp_path):
     assert entry["created_at"] == created
 
 
+def test_replacing_expired_sprite_makes_new_snapshot_usable(monkeypatch, tmp_path):
+    monkeypatch.setenv("RLLM_HOME", str(tmp_path))
+    reg = SnapshotRegistry.load()
+    make_group(reg, "bench", [make_task_env("key", "old")], backend="sprites", ttl_hours=0)
+    assert reg.lookup_env("key", "sprites") is None
+    make_group(reg, "bench", [make_task_env("key", "new")], backend="sprites")
+    assert SnapshotRegistry.load().lookup_env("key", "sprites") == "new"
+
+
 def test_renew_refreshes_member_ttls_without_rebuild(monkeypatch, tmp_path):
     monkeypatch.setenv("RLLM_HOME", str(tmp_path))
     reg = SnapshotRegistry.load()

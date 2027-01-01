@@ -70,9 +70,13 @@ def env_key(backend: str, base_image: str, run_commands: list[str], install_scri
 
 def env_key_for(task: Task, backend: str, install_script: str = "") -> str:
     """Fingerprint a task's environment via the shared image/RUN resolution."""
-    from rllm.eval._resolution import _dockerfile_run_commands, _resolve_image
+    from rllm.eval._resolution import _dockerfile_run_commands, _resolve_image, _sandbox_resource_kwargs
 
-    return env_key(backend, _resolve_image(task, backend), _dockerfile_run_commands(task), install_script)
+    image = _resolve_image(task, backend)
+    # Forks inherit the source Sprite's limits. Don't pool or reuse differently sized VMs.
+    if backend == "sprites" and (resources := _sandbox_resource_kwargs(task, backend)):
+        image += "\nresources:" + json.dumps(resources, sort_keys=True)
+    return env_key(backend, image, _dockerfile_run_commands(task), install_script)
 
 
 def install_script_for(agent_flow: object) -> str:
@@ -171,6 +175,7 @@ class SnapshotRegistry:
         self.path = path or _registry_path()
         self._envs: dict[str, dict] = envs if envs is not None else {}
         self._groups: dict[str, dict] = groups if groups is not None else {}
+        self._retired_sprites: set[str] = set()
         self._lock = threading.Lock()
 
     def __getstate__(self) -> dict:
@@ -252,6 +257,11 @@ class SnapshotRegistry:
         with self._lock:
             self._reload_locked()
             for t in tasks:
+                # Persist the old source in the same atomic write as its replacement.
+                if backend == "sprites":
+                    old = self._envs.get(t["env_key"], {}).get("ref")
+                    if old and old != t["ref"]:
+                        self._retired_sprites.add(old)
                 self._envs[t["env_key"]] = self._env_entry(t["env_key"], backend, t["ref"], t["base_image"], ttl_hours, force)
             group_id = _make_group_id(dataset, slice_spec, len(tasks))
             self._groups[group_id] = {
@@ -264,6 +274,21 @@ class SnapshotRegistry:
             }
             self._save()
             return group_id
+
+    def cleanup_sprites(self, unrecorded: tuple[str, ...] = ()) -> set[str]:
+        """Retry retired sources only from explicit CLI actions, never from training."""
+        from rllm.sandbox.sandboxed_flow import delete_snapshot
+
+        with self._lock:
+            self._reload_locked()
+            # An interruption may have happened just after the atomic rename.
+            active = {entry.get("ref") for entry in self._envs.values()}
+            candidates = self._retired_sprites.union(unrecorded) - active
+            failed = {ref for ref in candidates if not delete_snapshot("sprites", ref)}
+            if failed != self._retired_sprites:
+                self._retired_sprites = failed
+                self._save()
+            return failed
 
     def renew(self, group_id: str, ttl_hours: float = _DEFAULT_TTL_HOURS) -> int:
         """Refresh the expiry of a group's members without rebuilding. Returns members renewed."""
@@ -341,12 +366,14 @@ class SnapshotRegistry:
         data = self._read(self.path)
         self._envs = data.get("envs", {})
         self._groups = data.get("groups", {})
+        self._retired_sprites = set(data.get("retired_sprites", []))
 
     def _env_entry(self, key: str, backend: str, ref: str, base_image: str, ttl_hours: float, force: bool) -> dict:
         """Build an env entry; a non-force reuse keeps the prior expiry so re-creates never renew TTL."""
         prior = self._envs.get(key, {})
         prior_expiry = prior.get("expires_at")
-        if force or prior_expiry is None:
+        # A new source Sprite is a rebuild, even without --force after expiry.
+        if force or prior_expiry is None or (backend == "sprites" and prior.get("ref") != ref):
             expires_at = (_now() + timedelta(hours=ttl_hours)).isoformat()
         else:
             expires_at = prior_expiry  # reuse: only --force or `renew` moves a horizon forward
@@ -423,7 +450,10 @@ class SnapshotRegistry:
         os.replace(tmp, path)
 
     def _save(self) -> None:
-        self._write(self.path, {"version": 2, "envs": self._envs, "groups": self._groups})
+        data = {"version": 2, "envs": self._envs, "groups": self._groups}
+        if self._retired_sprites:
+            data["retired_sprites"] = sorted(self._retired_sprites)
+        self._write(self.path, data)
 
 
 __all__ = ["env_key", "env_key_for", "install_script_for", "keys_for_tasks", "get_sandbox", "SnapshotRegistry"]
