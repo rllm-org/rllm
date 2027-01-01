@@ -234,6 +234,16 @@ def _sandbox_resource_kwargs(task: Task, backend: str) -> dict:
             kw["cpu"] = float(cpus)
         if mem_mb:
             kw["memory"] = int(mem_mb)
+    elif backend == "sprites":
+        config = {}
+        if cpus:
+            config["max_cpus"] = int(cpus)
+        if mem_mb:
+            config["max_ram_gb"] = int(mem_mb) / 1024
+        if disk_mb:
+            config["max_disk_gb"] = int(disk_mb) / 1024
+        if config:
+            kw["config"] = config
     elif backend == "daytona":
         if cpus:
             kw["cpu"] = int(cpus)
