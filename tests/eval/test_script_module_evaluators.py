@@ -247,6 +247,59 @@ def evaluate(metadata, trajectory):
         assert out.is_correct is False
         assert "boom" in out.metadata["error"]
 
+    def test_positional_fallback_custom_param_names(self, tmp_path):
+        bench = _verifier_dir(
+            tmp_path,
+            """
+def evaluate(item, ep):
+    return 1.0 if ep.trajectories[-1].output == "ok" else 0.0
+""",
+        )
+        ev = PythonModuleEvaluator.from_module(bench)
+        ep = Episode(trajectories=[Trajectory(uid="t", name="x", task="0", output="ok")])
+        out = ev.evaluate(Task(id="0", instruction="", metadata={}, dataset_dir=bench), ep)
+        assert out.reward == 1.0
+        assert out.is_correct is True
+        assert "error" not in out.metadata
+
+        sub = tmp_path / "one"
+        sub.mkdir()
+        bench_one = _verifier_dir(
+            sub,
+            """
+def evaluate(item):
+    return 1.0 if item.metadata.get("ok") else 0.0
+""",
+        )
+        ev_one = PythonModuleEvaluator.from_module(bench_one)
+        out_one = ev_one.evaluate(Task(id="0", instruction="", metadata={"ok": True}, dataset_dir=bench_one), ep)
+        assert out_one.reward == 1.0
+        assert out_one.is_correct is True
+
+    def test_required_sandbox_param_receives_none_when_host_only(self, tmp_path):
+        bench = _verifier_dir(
+            tmp_path,
+            """
+def evaluate(task, episode, sandbox):
+    return 1.0 if sandbox is None else 0.0
+""",
+        )
+        ev = PythonModuleEvaluator.from_module(bench)
+        out = ev.evaluate(Task(id="0", instruction="", metadata={}, dataset_dir=bench), Episode())
+        assert out.reward == 1.0
+        assert out.is_correct is True
+
+    def test_from_module_assigns_unique_module_names_per_task_dir(self, tmp_path):
+        bench = tmp_path / "shared-dataset"
+        for name, val in (("task_a", 0.25), ("task_b", 0.75)):
+            tests_dir = bench / name / "tests"
+            tests_dir.mkdir(parents=True)
+            (tests_dir / "evaluate.py").write_text(f"def evaluate(task, episode):\n    return {val}\n")
+
+        ev_a = PythonModuleEvaluator.from_module(bench / "task_a")
+        ev_b = PythonModuleEvaluator.from_module(bench / "task_b")
+        assert ev_a.fn.__module__ != ev_b.fn.__module__
+
 
 # ---------------------------------------------------------------------------
 # _coerce_eval_result

@@ -62,7 +62,10 @@ class PythonModuleEvaluator:
         if not file_path.exists():
             raise FileNotFoundError(f"Verifier module not found: {file_path}")
 
-        spec = importlib.util.spec_from_file_location(f"_rllm_verifier_{dataset_dir.name}", str(file_path))
+        import hashlib
+
+        path_digest = hashlib.sha256(str(file_path.resolve()).encode("utf-8")).hexdigest()[:12]
+        spec = importlib.util.spec_from_file_location(f"_rllm_verifier_{path_digest}", str(file_path))
         if spec is None or spec.loader is None:
             raise ImportError(f"Cannot load verifier from {file_path}")
         module = importlib.util.module_from_spec(spec)
@@ -73,10 +76,22 @@ class PythonModuleEvaluator:
             raise AttributeError(f"Function '{function}' not found in {file_path}")
         return cls(fn, module_name=str(file_path))
 
-    def evaluate(self, task: Task, episode: Episode) -> EvalOutput:
+    def _invoke(self, task: Task, episode: Episode):
         kwargs = self._build_kwargs(task, episode)
+        if kwargs is not None:
+            return self.fn(**kwargs)
+
+        positional = [p for p in self._params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+        has_var_positional = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in self._params)
+        if has_var_positional or len(positional) >= 2:
+            return self.fn(task, episode)
+        if len(positional) == 1:
+            return self.fn(task)
+        return self.fn()
+
+    def evaluate(self, task: Task, episode: Episode) -> EvalOutput:
         try:
-            result = self.fn(**kwargs)
+            result = self._invoke(task, episode)
         except Exception as e:
             logger.exception("Verifier %s raised: %s", self.module_name, e)
             return EvalOutput(reward=0.0, is_correct=False, metadata={"error": f"verifier exception: {e}"})
@@ -85,7 +100,7 @@ class PythonModuleEvaluator:
 
     # ------------------------------------------------------------------
 
-    def _build_kwargs(self, task: Task, episode: Episode) -> dict:
+    def _build_kwargs(self, task: Task, episode: Episode) -> dict | None:
         """Map (task, episode) onto whatever signature the user wrote.
 
         Recognised parameter names (in priority order):
@@ -107,12 +122,9 @@ class PythonModuleEvaluator:
                 out[name] = episode
             elif name == "trajectory":
                 out[name] = _trajectory_as_dict(episode)
-            elif name == "sandbox" and self.sandbox is not None:
+            elif name == "sandbox" and (self.sandbox is not None or p.default is inspect.Parameter.empty):
                 out[name] = self.sandbox
-        # If nothing matched, fall back to (task, episode) positionally
-        if not out:
-            return {"task": task, "episode": episode}
-        return out
+        return out or None
 
 
 # ---------------------------------------------------------------------------

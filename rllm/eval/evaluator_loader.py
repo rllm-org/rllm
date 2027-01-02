@@ -185,10 +185,17 @@ class _FunctionEvaluator:
             elif p.name == "trajectory":
                 kwargs["trajectory"] = _trajectory_as_dict(episode)
 
-        if not kwargs:
-            kwargs = {"task": task, "episode": episode}
-
-        result = self.fn(**kwargs)
+        if kwargs:
+            result = self.fn(**kwargs)
+        else:
+            positional = [p for p in self._params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+            has_var_positional = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in self._params)
+            if has_var_positional or len(positional) >= 2:
+                result = self.fn(task, episode)
+            elif len(positional) == 1:
+                result = self.fn(task)
+            else:
+                result = self.fn()
         return _coerce_eval_result(result)
 
 
