@@ -288,7 +288,7 @@ def _split_train_val(rows: list[dict], val_fraction: float, seed: int) -> tuple[
 
     by_task: dict = {}
     for r in rows:
-        by_task.setdefault(r.get("task_id"), []).append(r)
+        by_task.setdefault((r.get("source_dataset"), r.get("task_id")), []).append(r)
     task_ids = list(by_task.keys())
     random.Random(seed).shuffle(task_ids)
     n_val = int(len(task_ids) * val_fraction)
@@ -309,7 +309,7 @@ def _split_train_val(rows: list[dict], val_fraction: float, seed: int) -> tuple[
 @click.option("--select", default="correct", type=click.Choice(["correct", "best", "best-n", "shortest", "all"]), help="Which trajectories to keep per task (default: correct).")
 @click.option("--max-per-task", default=None, type=int, help="Cap trajectories kept per task.")
 @click.option("--min-reward", default=None, type=float, help="Per-trajectory passing threshold on the metric (default: use is_correct).")
-@click.option("--dedup/--no-dedup", default=False, help="Drop duplicate assistant solutions (default: off).")
+@click.option("--dedup/--no-dedup", default=False, help="Drop duplicate assistant solutions per task (default: off).")
 @click.option("--trajectory", default=None, help="Named trajectory to extract for multi-agent flows (default: first).")
 @click.option("--split", default="train", help="Split name to register the curated rows under (default: train).")
 @click.option("--val-fraction", default=0.0, type=float, help="Hold out this fraction of tasks as a validation split.")

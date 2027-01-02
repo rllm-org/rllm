@@ -89,8 +89,11 @@ class EvalEpisodeStore:
         """Compute the file path for ``episode`` at index ``idx``."""
         task = episode.task
         task_id = getattr(task, "id", None) if task is not None else None
-        if task_id is None:
-            task_id = episode.id
+        if not task_id:
+            # AgentFlowEngine stamps episode.id as "<task_id>:<rollout_idx>"; strip only
+            # a numeric rollout suffix so non-numeric colons (e.g. "suite:task_a") stay distinct.
+            prefix, sep, suffix = episode.id.rpartition(":")
+            task_id = prefix if sep and prefix and suffix.isdigit() else episode.id
         return self.episodes_dir / f"episode_{idx:06d}_{_sanitize(task_id)}.json"
 
     def write(self, idx: int, episode: Episode) -> Path:

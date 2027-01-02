@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import mean
@@ -55,7 +56,7 @@ class CurationConfig:
     select: str = "correct"  # correct | best | best-n | shortest | all
     max_per_task: int | None = None
     min_reward: float | None = None  # passing predicate; None → use is_correct
-    dedup: bool = False
+    dedup: bool = False  # drop duplicate assistant solutions per task
     trajectory: str | None = None  # named trajectory to extract; None → first
 
     def validate(self) -> None:
@@ -104,6 +105,7 @@ class AttemptGroup:
 
     task_id: str
     metric: str
+    dataset_name: str = ""
     attempts: list[_AttemptRef] = field(default_factory=list)
 
     @property
@@ -162,6 +164,7 @@ class AttemptGroup:
 class _RunData:
     run_id: str
     run_dir: Path
+    dataset_name: str
     attempts: int
     items: list  # list[EvalItem]
     episodes: dict[int, tuple[Path, str]]  # eval_idx -> (path, task_id)
@@ -203,7 +206,14 @@ def _load_run(ref: str | Path) -> _RunData:
     result = EvalResult.load(str(run_dir / "results.json"))
     attempts = max(1, int(result.attempts or 1))
     episodes = _index_episodes(run_dir / "episodes")
-    return _RunData(run_id=run_dir.name, run_dir=run_dir, attempts=attempts, items=list(result.items), episodes=episodes)
+    return _RunData(
+        run_id=run_dir.name,
+        run_dir=run_dir,
+        dataset_name=result.dataset_name,
+        attempts=attempts,
+        items=list(result.items),
+        episodes=episodes,
+    )
 
 
 def _metric_value(item, metric: str) -> float:
@@ -214,18 +224,53 @@ def _metric_value(item, metric: str) -> float:
     return float((item.signals or {}).get(metric, 0.0))
 
 
+def _resolve_legacy_attempt_task_ids(run: _RunData) -> dict[int, str]:
+    """Recover base task_ids for legacy runs whose episode filenames carry ``_<attempt>``.
+
+    Older runs sanitized ``episode.id`` (``<task_id>:<attempt>``) into
+    ``episode_NNNNNN_<task_id>_<attempt>.json``. We only strip when ``attempts > 1``
+    and at least two distinct attempts of the same ``item.idx`` end with their own
+    ``_<attempt>`` suffix and share the same non-empty prefix, avoiding false
+    stripping on tasks legitimately ending in ``_0``.
+    """
+    if run.attempts <= 1:
+        return {}
+
+    by_idx: dict[int, dict[int, str]] = {}
+    for item in run.items:
+        eval_idx = item.idx * run.attempts + item.attempt
+        ep = run.episodes.get(eval_idx)
+        if ep is not None:
+            by_idx.setdefault(item.idx, {})[item.attempt] = ep[1]
+
+    resolved: dict[int, str] = {}
+    for task_idx, by_attempt in by_idx.items():
+        if len(by_attempt) < 2:
+            continue
+        prefixes: set[str] = set()
+        for attempt, stem in by_attempt.items():
+            suffix = f"_{attempt}"
+            if not stem.endswith(suffix) or len(stem) <= len(suffix):
+                prefixes.clear()
+                break
+            prefixes.add(stem[: -len(suffix)])
+        if len(prefixes) == 1:
+            resolved[task_idx] = next(iter(prefixes))
+    return resolved
+
+
 def _build_groups(runs: list[_RunData], metric: str) -> list[AttemptGroup]:
-    """Group every rollout by stable task id, pooling across runs."""
-    groups: dict[str, AttemptGroup] = {}
+    """Group every rollout by stable (dataset, task_id), pooling across runs."""
+    groups: dict[tuple[str, str], AttemptGroup] = {}
     for run in runs:
+        base_task_ids = _resolve_legacy_attempt_task_ids(run)
         for item in run.items:
             # The runner expands task `idx` into `attempts` adjacent rollouts,
             # so the on-disk episode index is idx*attempts + attempt.
             eval_idx = item.idx * run.attempts + item.attempt
             ep = run.episodes.get(eval_idx)
             path = ep[0] if ep else None
-            task_id = ep[1] if ep else None
-            key = task_id if task_id is not None else f"{run.run_id}:t{item.idx}"
+            key = base_task_ids.get(item.idx, ep[1]) if ep is not None else f"{run.run_id}:t{item.idx}"
             ref = _AttemptRef(
                 run_id=run.run_id,
                 eval_idx=eval_idx,
@@ -237,7 +282,7 @@ def _build_groups(runs: list[_RunData], metric: str) -> list[AttemptGroup]:
                 error=item.error,
                 episode_path=path,
             )
-            groups.setdefault(key, AttemptGroup(task_id=key, metric=metric)).attempts.append(ref)
+            groups.setdefault((run.dataset_name, key), AttemptGroup(task_id=key, metric=metric, dataset_name=run.dataset_name)).attempts.append(ref)
     return list(groups.values())
 
 
@@ -340,6 +385,7 @@ def _make_row(ref: _AttemptRef, group: AttemptGroup, messages: list[dict]) -> di
     return {
         "messages": messages,
         "source_run": ref.run_id,
+        "source_dataset": group.dataset_name,
         "task_id": group.task_id,
         "attempt": ref.attempt,
         "score": ref.score,
@@ -347,9 +393,62 @@ def _make_row(ref: _AttemptRef, group: AttemptGroup, messages: list[dict]) -> di
     }
 
 
+def _normalize_tool_calls(tool_calls: object) -> object:
+    """Strip top-level server-assigned call IDs; keep raw arguments as emitted."""
+    if not isinstance(tool_calls, list):
+        return tool_calls
+    return [{k: v for k, v in tc.items() if k != "id"} if isinstance(tc, dict) else tc for tc in tool_calls]
+
+
 def _assistant_signature(messages: list[dict]) -> str:
-    parts = [str(m.get("content", "")) for m in messages if m.get("role") == "assistant"]
-    return hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()
+    """Hash all assistant turns (content, tool calls, name) into a canonical digest."""
+    turns: list[dict] = []
+    for m in messages:
+        if m.get("role") != "assistant":
+            continue
+        content = m.get("content")
+        turn: dict = {"content": "" if content is None else content}
+        tool_calls = m.get("tool_calls")
+        if tool_calls:
+            turn["tool_calls"] = _normalize_tool_calls(tool_calls)
+        if m.get("name"):
+            turn["name"] = m["name"]
+        turns.append(turn)
+    payload = json.dumps(turns, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()
+
+
+def _iter_loaded(cands: list[_AttemptRef], trajectory: str | None, stats: CurationStats) -> Iterator[tuple[_AttemptRef, list[dict]]]:
+    for ref in cands:
+        messages = _load_messages(ref, trajectory)
+        if messages is None:
+            stats.rows_skipped_no_messages += 1
+            continue
+        yield ref, messages
+
+
+def _select_group_rows(group: AttemptGroup, config: CurationConfig, stats: CurationStats) -> list[dict]:
+    """Select (and optionally deduplicate) rows for a single task group."""
+    cands = _ranked_candidates(group, config)
+    limit = 1 if config.select == "best" else config.max_per_task
+    stream: Iterable[tuple[_AttemptRef, list[dict]]] = _iter_loaded(cands, config.trajectory, stats)
+    if config.select == "shortest":
+        stream = sorted(stream, key=lambda pair: _content_len(pair[1]))
+
+    seen: set[str] = set()
+    kept: list[dict] = []
+    for ref, messages in stream:
+        if config.dedup:
+            sig = _assistant_signature(messages)
+            if sig in seen:
+                stats.rows_deduped += 1
+                continue
+            seen.add(sig)
+        kept.append(_make_row(ref, group, messages))
+        # Check cap after appending so lazy _iter_loaded does not deserialize past limit.
+        if limit is not None and len(kept) >= limit:
+            break
+    return kept
 
 
 # ---------------------------------------------------------------------------
@@ -383,44 +482,7 @@ def curate(run_dirs: list[str | Path], config: CurationConfig | None = None) -> 
         if not flt.evaluate(group.filter_namespace()):
             continue
         stats.tasks_kept += 1
-        cands = _ranked_candidates(group, config)
-
-        if config.select == "shortest":
-            loaded = []
-            for ref in cands:
-                messages = _load_messages(ref, config.trajectory)
-                if messages is None:
-                    stats.rows_skipped_no_messages += 1
-                    continue
-                loaded.append((ref, messages, _content_len(messages)))
-            loaded.sort(key=lambda t: t[2])
-            if config.max_per_task is not None:
-                loaded = loaded[: config.max_per_task]
-            rows.extend(_make_row(ref, group, messages) for ref, messages, _ in loaded)
-        else:
-            limit = 1 if config.select == "best" else config.max_per_task
-            taken = 0
-            for ref in cands:
-                if limit is not None and taken >= limit:
-                    break
-                messages = _load_messages(ref, config.trajectory)
-                if messages is None:
-                    stats.rows_skipped_no_messages += 1
-                    continue
-                rows.append(_make_row(ref, group, messages))
-                taken += 1
-
-    if config.dedup:
-        seen: set[str] = set()
-        deduped: list[dict] = []
-        for row in rows:
-            key = _assistant_signature(row["messages"])
-            if key in seen:
-                stats.rows_deduped += 1
-                continue
-            seen.add(key)
-            deduped.append(row)
-        rows = deduped
+        rows.extend(_select_group_rows(group, config, stats))
 
     stats.rows_emitted = len(rows)
     return rows, stats
