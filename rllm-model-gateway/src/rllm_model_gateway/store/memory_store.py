@@ -13,6 +13,8 @@ from typing import Any
 # and unpack on read so the external dict contract (plain lists) is unchanged.
 _INT_ARRAY_FIELDS = ("prompt_token_ids", "completion_token_ids")
 _FLOAT_ARRAY_FIELDS = ("logprobs",)
+_PACK_SPEC = (("prompt_token_ids", "i"), ("completion_token_ids", "i"), ("logprobs", "d"))
+_PACKED_FIELDS = (*_INT_ARRAY_FIELDS, *_FLOAT_ARRAY_FIELDS)
 
 
 def _pack(data: dict[str, Any]) -> dict[str, Any]:
@@ -23,25 +25,24 @@ def _pack(data: dict[str, Any]) -> dict[str, Any]:
     untouched, so this never changes what a reader sees after :func:`_unpack`.
     """
     out: dict[str, Any] | None = None
-    for fields, typecode in ((_INT_ARRAY_FIELDS, "i"), (_FLOAT_ARRAY_FIELDS, "d")):
-        for name in fields:
-            value = data.get(name)
-            if type(value) is not list or not value:
-                continue
-            try:
-                packed = array.array(typecode, value)
-            except (TypeError, ValueError, OverflowError):
-                continue  # non-numeric / out-of-range: keep the original list
-            if out is None:
-                out = dict(data)
-            out[name] = packed
+    for name, typecode in _PACK_SPEC:
+        value = data.get(name)
+        if type(value) is not list or not value:
+            continue
+        try:
+            packed = array.array(typecode, value)
+        except (TypeError, ValueError, OverflowError):
+            continue  # non-numeric / out-of-range: keep the original list
+        if out is None:
+            out = dict(data)
+        out[name] = packed
     return out if out is not None else data
 
 
 def _unpack(data: dict[str, Any]) -> dict[str, Any]:
     """Inverse of :func:`_pack` — restore packed arrays to plain lists."""
     out: dict[str, Any] | None = None
-    for name in (*_INT_ARRAY_FIELDS, *_FLOAT_ARRAY_FIELDS):
+    for name in _PACKED_FIELDS:
         value = data.get(name)
         if isinstance(value, array.array):
             if out is None:
@@ -58,17 +59,23 @@ class MemoryTraceStore:
         self._traces: dict[str, dict[str, Any]] = {}
         # trace_id -> created_at
         self._timestamps: dict[str, float] = {}
-        # session_id -> list[trace_id]  (insertion order)
-        self._session_index: dict[str, list[str]] = defaultdict(list)
+        # session_id -> dict[trace_id, None]  (insertion-ordered O(1) membership)
+        self._session_index: dict[str, dict[str, None]] = defaultdict(dict)
+        # trace_id -> number of sessions referencing it
+        self._trace_ref_count: dict[str, int] = {}
 
     async def store_trace(self, trace_id: str, session_id: str, data: dict[str, Any]) -> None:
         now = time.time()
         self._traces[trace_id] = _pack(data)
-        if trace_id not in self._timestamps:
-            self._timestamps[trace_id] = now
+        timestamps = self._timestamps
+        if trace_id not in timestamps:
+            timestamps[trace_id] = now
         idx = self._session_index[session_id]
-        if trace_id not in idx:
-            idx.append(trace_id)
+        prev_len = len(idx)
+        idx[trace_id] = None
+        if len(idx) > prev_len:
+            ref_counts = self._trace_ref_count
+            ref_counts[trace_id] = ref_counts.get(trace_id, 0) + 1
 
     async def get_trace(self, trace_id: str) -> dict[str, Any] | None:
         data = self._traces.get(trace_id)
@@ -80,30 +87,49 @@ class MemoryTraceStore:
         since: float | None = None,
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
-        ids = self._session_index.get(session_id, [])
-        results: list[dict[str, Any]] = []
+        ids = self._session_index.get(session_id)
+        if not ids or (limit is not None and limit <= 0):
+            return []
+        traces = self._traces
+        if since is None:
+            if limit is None:
+                return [_unpack(traces[tid]) for tid in ids if tid in traces]
+            results: list[dict[str, Any]] = []
+            for tid in ids:
+                data = traces.get(tid)
+                if data is not None:
+                    results.append(_unpack(data))
+                    if len(results) >= limit:
+                        break
+            return results
+        results = []
+        timestamps = self._timestamps
         for tid in ids:
-            ts = self._timestamps.get(tid, 0.0)
-            if since is not None and ts < since:
+            if timestamps.get(tid, 0.0) < since:
                 continue
-            data = self._traces.get(tid)
+            data = traces.get(tid)
             if data is not None:
-                results.append(data)
-        if limit is not None:
-            results = results[:limit]
-        return [_unpack(d) for d in results]
+                results.append(_unpack(data))
+                if limit is not None and len(results) >= limit:
+                    break
+        return results
 
     async def delete_session(self, session_id: str) -> int:
-        ids = self._session_index.pop(session_id, [])
-        # Collect trace_ids referenced by other sessions
-        referenced: set[str] = set()
-        for sid, tids in self._session_index.items():
-            referenced.update(tids)
+        ids = self._session_index.pop(session_id, None)
+        if not ids:
+            return 0
         deleted = 0
+        traces = self._traces
+        timestamps = self._timestamps
+        ref_counts = self._trace_ref_count
         for tid in ids:
-            if tid not in referenced:
-                self._traces.pop(tid, None)
-                self._timestamps.pop(tid, None)
+            remaining = ref_counts.get(tid, 0) - 1
+            if remaining > 0:
+                ref_counts[tid] = remaining
+            else:
+                ref_counts.pop(tid, None)
+                traces.pop(tid, None)
+                timestamps.pop(tid, None)
                 deleted += 1
         return deleted
 
