@@ -18,10 +18,301 @@ except ImportError:
     latex2text = None
     sympy_parser = None
 
+try:
+    from pylatexenc import latexwalker
+except ImportError:
+    latexwalker = None
+
 
 def _check_rewards_deps():
     if sympy is None:
         raise ImportError("Math reward utilities require extra dependencies. Install with: pip install rllm[rewards]")
+
+
+_TEXT_PREFIX_RE = re.compile(r"^\\text\{(?P<text>.+?)\}")
+_UNIT_NAMES = (
+    "degree",
+    "cm",
+    "centimeter",
+    "meter",
+    "mile",
+    "second",
+    "minute",
+    "hour",
+    "day",
+    "week",
+    "month",
+    "year",
+    "foot",
+    "feet",
+    "inch",
+    "yard",
+)
+_ANY_UNIT_RE = re.compile("|".join(_UNIT_NAMES))
+_UNIT_REGEXES = tuple((unit, re.compile(rf"{unit}(?:es)?(?:s)? *(?:\^[0-9]+)?")) for unit in _UNIT_NAMES)
+_CIRC_RE = re.compile(r"\^ *\\circ")
+_COMMA_BANG_RE = re.compile(r",\\! *")
+_MINUS_SPACE_RE = re.compile(r"- *")
+_MIXED_NUMBER_RE = re.compile(r"([0-9]) +([0-9])")
+_THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d\d\d(?:\D|$))")
+_IS_FRAC_RE = re.compile(r"^-?[0-9]+.?/0*[1-9][0-9]*.?$")
+_BOX_TAG_RE = re.compile(r"<\|begin_of_box\|>([\s\S]*?)<\|end_of_box\|>")
+
+_LATEX_SPACE_CHARS = frozenset(" \t\n\r")
+_LATEX_BAILOUT_CHARS = frozenset("%$~&`'!?#-")
+_LATEX_ZERO_ARG_MACROS = (
+    ("\\infty", "inf"),
+    ("\\times", "*"),
+    ("\\cdot", "*"),
+    ("\\cup", "U"),
+    ("\\pi", "pi"),
+)
+_LATEX_UNICODE_MAP = {
+    "√": "sqrt",
+    "π": "pi",
+    "∞": "inf",
+    "∪": "U",
+    "·": "*",
+    "×": "*",
+}
+
+_LATEX_RESOURCES: tuple | None = None
+_LATEX_LOCK = threading.Lock()
+
+
+def _get_latex_resources():
+    global _LATEX_RESOURCES
+    if _LATEX_RESOURCES is None:
+        with _LATEX_LOCK:
+            if _LATEX_RESOURCES is None:
+                _LATEX_RESOURCES = (
+                    latex2text.LatexNodes2Text(),
+                    latexwalker.get_default_latex_context_db() if latexwalker is not None else None,
+                )
+    return _LATEX_RESOURCES
+
+
+def _slow_parse_latex(expr: str) -> str:
+    _check_rewards_deps()
+    conv, walker_ctx = _get_latex_resources()
+    if walker_ctx is None:
+        expr = latex2text.LatexNodes2Text().latex_to_text(expr)
+    else:
+        nodes = latexwalker.LatexWalker(expr, latex_context=walker_ctx).get_latex_nodes()[0]
+        expr = conv.nodelist_to_text(nodes)
+
+    # Replace the specific characters that this parser uses.
+    expr = expr.replace("√", "sqrt")
+    expr = expr.replace("π", "pi")
+    expr = expr.replace("∞", "inf")
+    expr = expr.replace("∪", "U")
+    expr = expr.replace("·", "*")
+    expr = expr.replace("×", "*")
+
+    return expr.strip()
+
+
+def _parse_latex_arg(expr: str, i: int, n: int) -> tuple[str, int] | None:
+    """Parse one mandatory LaTeX argument (braced group, zero-arg macro, or ASCII char)."""
+    if i >= n:
+        return None
+    ch = expr[i]
+    if ch == "{":
+        depth = 1
+        start = i + 1
+        i += 1
+        while i < n and depth > 0:
+            c = expr[i]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            elif c in _LATEX_BAILOUT_CHARS:
+                return None
+            i += 1
+        if depth != 0:
+            return None
+        raw = expr[start:i]
+        if "\\" in raw or "{" in raw:
+            arg = _fast_parse_latex_core(raw, strip_outer=False)
+            if arg is None:
+                return None
+        else:
+            arg = raw.translate(_LATEX_UNICODE_MAP) if not raw.isascii() else raw
+        return arg, i + 1
+
+    if ch == "\\":
+        for mname, repl in _LATEX_ZERO_ARG_MACROS:
+            if expr.startswith(mname, i):
+                end_name = i + len(mname)
+                if end_name < n and expr[end_name].isascii() and expr[end_name].isalpha():
+                    return None
+                i = end_name
+                while i < n and expr[i] in _LATEX_SPACE_CHARS:
+                    i += 1
+                return repl, i
+        return None
+
+    if ch in "{}[]\\" or ord(ch) >= 128 or ch in _LATEX_BAILOUT_CHARS:
+        return None
+    return ch, i + 1
+
+
+def _fast_parse_latex_core(expr: str, *, strip_outer: bool) -> str | None:
+    """Single-pass O(L) parser for common balanced math LaTeX expressions.
+
+    Returns ``None`` to fall back to ``pylatexenc`` whenever an unhandled macro,
+    special character, comment, math delimiter, optional argument, non-ASCII
+    character, or unbalanced brace is encountered.
+    """
+    n = len(expr)
+    out: list[str] = []
+    i = 0
+
+    while i < n:
+        ch = expr[i]
+        if ch == "\\":
+            if expr.startswith("\\frac", i):
+                end_name = i + 5
+                if end_name < n and expr[end_name].isascii() and expr[end_name].isalpha():
+                    return None
+                i = end_name
+                while i < n and expr[i] in _LATEX_SPACE_CHARS:
+                    i += 1
+                parsed1 = _parse_latex_arg(expr, i, n)
+                if parsed1 is None:
+                    return None
+                arg1, i = parsed1
+                while i < n and expr[i] in _LATEX_SPACE_CHARS:
+                    i += 1
+                parsed2 = _parse_latex_arg(expr, i, n)
+                if parsed2 is None:
+                    return None
+                arg2, i = parsed2
+                out.append(arg1)
+                out.append("/")
+                out.append(arg2)
+            elif expr.startswith("\\sqrt", i):
+                end_name = i + 5
+                if end_name < n and expr[end_name].isascii() and expr[end_name].isalpha():
+                    return None
+                i = end_name
+                while i < n and expr[i] in _LATEX_SPACE_CHARS:
+                    i += 1
+                if i >= n or expr[i] == "[":
+                    return None
+                parsed = _parse_latex_arg(expr, i, n)
+                if parsed is None:
+                    return None
+                arg1, i = parsed
+                out.append("sqrt(")
+                out.append(arg1)
+                out.append(")")
+            else:
+                for mname, repl in _LATEX_ZERO_ARG_MACROS:
+                    if expr.startswith(mname, i):
+                        end_name = i + len(mname)
+                        if end_name < n and expr[end_name].isascii() and expr[end_name].isalpha():
+                            return None
+                        out.append(repl)
+                        i = end_name
+                        while i < n and expr[i] in _LATEX_SPACE_CHARS:
+                            i += 1
+                        break
+                else:
+                    return None
+        elif ch == "{":
+            parsed = _parse_latex_arg(expr, i, n)
+            if parsed is None:
+                return None
+            inner, i = parsed
+            out.append(inner)
+        elif ch in "}%$~&`'!?#":
+            return None
+        elif ord(ch) < 128:
+            if ch == "-" and i + 1 < n and expr[i + 1] == "-":
+                return None
+            out.append(ch)
+            i += 1
+        else:
+            return None
+
+    res = "".join(out)
+    return res.strip() if strip_outer else res
+
+
+def _fix_fracs(string: str) -> str:
+    if "\\frac" not in string:
+        return string
+    parts = string.split("\\frac")
+    first, rest = parts[0], parts[1]
+    if len(parts) == 2:
+        if rest[0] == "{":
+            return first + "\\frac" + rest
+        if len(rest) < 2:
+            return string
+        a, b = rest[0], rest[1]
+        if b != "{":
+            return f"{first}\\frac{{{a}}}{{{b}}}{rest[2:]}"
+        return f"{first}\\frac{{{a}}}{b}{rest[2:]}"
+
+    out = [first]
+    for substr in parts[1:]:
+        if substr[0] == "{":
+            out.append("\\frac" + substr)
+        else:
+            if len(substr) < 2:
+                return string
+            a, b = substr[0], substr[1]
+            if b != "{":
+                out.append(f"\\frac{{{a}}}{{{b}}}{substr[2:]}")
+            else:
+                out.append(f"\\frac{{{a}}}{b}{substr[2:]}")
+    return "".join(out)
+
+
+def _fix_a_slash_b(string: str) -> str:
+    idx = string.find("/")
+    if idx == -1 or string.find("/", idx + 1) != -1:
+        return string
+    try:
+        a = int(string[:idx])
+        b = int(string[idx + 1 :])
+        if string != f"{a}/{b}":
+            return string
+        return f"\\frac{{{a}}}{{{b}}}"
+    except Exception:
+        return string
+
+
+def _remove_right_units(string: str) -> str:
+    # "\\text{ " only ever occurs (at least in the val set) when describing units
+    idx = string.find("\\text{ ")
+    if idx == -1:
+        return string
+    assert string.find("\\text{ ", idx + 1) == -1
+    return string[:idx]
+
+
+def _fix_sqrt(string: str) -> str:
+    if "\\sqrt" not in string:
+        return string
+    parts = string.split("\\sqrt")
+    first, rest = parts[0], parts[1]
+    if len(parts) == 2:
+        if rest[0] != "{":
+            return f"{first}\\sqrt{{{rest[0]}}}{rest[1:]}"
+        return first + "\\sqrt" + rest
+
+    out = [first]
+    for split in parts[1:]:
+        if split[0] != "{":
+            out.append(f"\\sqrt{{{split[0]}}}{split[1:]}")
+        else:
+            out.append("\\sqrt" + split)
+    return "".join(out)
 
 
 # Dan Hendrycks' code
@@ -31,147 +322,96 @@ def mathd_normalize_answer(answer: str | None) -> str | None:
     answer = answer.strip()
     try:
         # Remove enclosing `\text{}`.
-        m = re.search(r"^\\text\{(?P<text>.+?)\}", answer)
-        if m is not None:
-            answer = m.group("text").strip()
+        if answer.startswith("\\text{"):
+            m = _TEXT_PREFIX_RE.search(answer)
+            if m is not None:
+                answer = m.group("text").strip()
         return _strip_string(answer)
     except Exception:
         return answer
 
 
 def _strip_string(string: str):
-    def _fix_fracs(string):
-        substrs = string.split("\\frac")
-        new_str = substrs[0]
-        if len(substrs) > 1:
-            substrs = substrs[1:]
-            for substr in substrs:
-                new_str += "\\frac"
-                if substr[0] == "{":
-                    new_str += substr
-                else:
-                    try:
-                        assert len(substr) >= 2
-                    except Exception:
-                        return string
-                    a = substr[0]
-                    b = substr[1]
-                    if b != "{":
-                        if len(substr) > 2:
-                            post_substr = substr[2:]
-                            new_str += "{" + a + "}{" + b + "}" + post_substr
-                        else:
-                            new_str += "{" + a + "}{" + b + "}"
-                    else:
-                        if len(substr) > 2:
-                            post_substr = substr[2:]
-                            new_str += "{" + a + "}" + b + post_substr
-                        else:
-                            new_str += "{" + a + "}" + b
-        string = new_str
-        return string
-
-    def _fix_a_slash_b(string):
-        if len(string.split("/")) != 2:
-            return string
-        a = string.split("/")[0]
-        b = string.split("/")[1]
-        try:
-            a = int(a)
-            b = int(b)
-            assert string == "{}/{}".format(a, b)
-            new_string = "\\frac{" + str(a) + "}{" + str(b) + "}"
-            return new_string
-        except Exception:
-            return string
-
-    def _remove_right_units(string):
-        # "\\text{ " only ever occurs (at least in the val set) when describing units
-        if "\\text{ " in string:
-            splits = string.split("\\text{ ")
-            assert len(splits) == 2
-            return splits[0]
-        else:
-            return string
-
-    def _fix_sqrt(string):
-        if "\\sqrt" not in string:
-            return string
-        splits = string.split("\\sqrt")
-        new_string = splits[0]
-        for split in splits[1:]:
-            if split[0] != "{":
-                a = split[0]
-                new_substr = "\\sqrt{" + a + "}" + split[1:]
-            else:
-                new_substr = "\\sqrt" + split
-            new_string += new_substr
-        return new_string
-
     # linebreaks
-    string = string.replace("\n", "")
-    # print(string)
+    if "\n" in string:
+        string = string.replace("\n", "")
 
     # remove inverse spaces
-    string = string.replace("\\!", "")
-    # print(string)
+    if "\\!" in string:
+        string = string.replace("\\!", "")
 
     # replace \\ with \
-    string = string.replace("\\\\", "\\")
-    # print(string)
+    if "\\\\" in string:
+        string = string.replace("\\\\", "\\")
 
     # replace tfrac and dfrac with frac
-    string = string.replace("tfrac", "frac")
-    string = string.replace("dfrac", "frac")
-    # print(string)
+    if "tfrac" in string:
+        string = string.replace("tfrac", "frac")
+    if "dfrac" in string:
+        string = string.replace("dfrac", "frac")
 
     # remove \left and \right
-    string = string.replace("\\left", "")
-    string = string.replace("\\right", "")
-    # print(string)
+    if "\\left" in string:
+        string = string.replace("\\left", "")
+    if "\\right" in string:
+        string = string.replace("\\right", "")
 
     # Remove circ (degrees)
-    string = string.replace("^{\\circ}", "")
-    string = string.replace("^\\circ", "")
+    if "^{\\circ}" in string:
+        string = string.replace("^{\\circ}", "")
+    if "^\\circ" in string:
+        string = string.replace("^\\circ", "")
 
     # remove dollar signs
-    string = string.replace("\\$", "")
+    if "\\$" in string:
+        string = string.replace("\\$", "")
 
     # remove units (on the right)
-    string = _remove_right_units(string)
+    if "\\text{ " in string:
+        string = _remove_right_units(string)
 
     # remove percentage
-    string = string.replace("\\%", "")
+    if "\\%" in string:
+        string = string.replace("\\%", "")
 
     # " 0." equivalent to " ." and "{0." equivalent to "{." Alternatively, add "0" if "." is the start of the string
-    string = string.replace(" .", " 0.")
-    string = string.replace("{.", "{0.")
-    # if empty, return empty string
-    if len(string) == 0:
+    if "." in string:
+        if " ." in string:
+            string = string.replace(" .", " 0.")
+        if "{." in string:
+            string = string.replace("{.", "{0.")
+        # if empty, return empty string
+        if not string:
+            return string
+        if string[0] == ".":
+            string = "0" + string
+    elif not string:
         return string
-    if string[0] == ".":
-        string = "0" + string
 
     # to consider: get rid of e.g. "k = " or "q = " at beginning
-    if len(string.split("=")) == 2:
-        if len(string.split("=")[0]) <= 2:
-            string = string.split("=")[1]
+    eq_idx = string.find("=")
+    if eq_idx != -1 and eq_idx <= 2 and string.find("=", eq_idx + 1) == -1:
+        string = string[eq_idx + 1 :]
 
     # fix sqrt3 --> sqrt{3}
-    string = _fix_sqrt(string)
+    if "\\sqrt" in string:
+        string = _fix_sqrt(string)
 
     # remove spaces
-    string = string.replace(" ", "")
+    if " " in string:
+        string = string.replace(" ", "")
 
     # \frac1b or \frac12 --> \frac{1}{b} and \frac{1}{2}, etc. Even works with \frac1{72} (but not \frac{72}1). Also does a/b --> \\frac{a}{b}
-    string = _fix_fracs(string)
+    if "\\frac" in string:
+        string = _fix_fracs(string)
 
     # manually change 0.5 --> \frac{1}{2}
     if string == "0.5":
         string = "\\frac{1}{2}"
 
     # NOTE: X/Y changed to \frac{X}{Y} in dataset, but in simple cases fix in case the model output is X/Y
-    string = _fix_a_slash_b(string)
+    if "/" in string:
+        string = _fix_a_slash_b(string)
 
     return string
 
@@ -198,17 +438,11 @@ def _parse_latex(expr: str) -> str:
     expr = expr.replace("\\tfrac", "\\frac")
     expr = expr.replace("\\dfrac", "\\frac")
     expr = expr.replace("\\frac", " \\frac")  # Play nice with mixed numbers.
-    expr = latex2text.LatexNodes2Text().latex_to_text(expr)
 
-    # Replace the specific characters that this parser uses.
-    expr = expr.replace("√", "sqrt")
-    expr = expr.replace("π", "pi")
-    expr = expr.replace("∞", "inf")
-    expr = expr.replace("∪", "U")
-    expr = expr.replace("·", "*")
-    expr = expr.replace("×", "*")
-
-    return expr.strip()
+    fast = _fast_parse_latex_core(expr, strip_outer=True)
+    if fast is not None:
+        return fast
+    return _slow_parse_latex(expr)
 
 
 def _is_float(num: str) -> bool:
@@ -227,14 +461,15 @@ def _is_int(x: float) -> bool:
 
 
 def _is_frac(expr: str) -> bool:
-    return bool(re.search(r"^-?[0-9]+.?/0*[1-9][0-9]*.?$", expr))
+    return "/" in expr and _IS_FRAC_RE.search(expr) is not None
 
 
 def _str_is_int(x: str) -> bool:
     try:
         x = _strip_properly_formatted_commas(x)
         x = float(x)
-        return abs(x - int(round(x))) <= 1e-7
+        rval = round(x)
+        return abs(x - rval) <= 1e-7
     except Exception:
         return False
 
@@ -250,20 +485,14 @@ def _inject_implicit_mixed_number(step: str):
     Automatically make a mixed number evalable
     e.g. 7 3/4 => 7+3/4
     """
-    p1 = re.compile("([0-9]) +([0-9])")
-    step = p1.sub("\\1+\\2", step)  ## implicit mults
-    return step
+    return _MIXED_NUMBER_RE.sub("\\1+\\2", step)  ## implicit mults
 
 
 def _strip_properly_formatted_commas(expr: str):
     # We want to be careful because we don't want to strip tuple commas
-    p1 = re.compile(r"(\d)(,)(\d\d\d)($|\D)")
-    while True:
-        next_expr = p1.sub("\\1\\3\\4", expr)
-        if next_expr == expr:
-            break
-        expr = next_expr
-    return next_expr
+    if "," not in expr:
+        return expr
+    return _THOUSANDS_COMMA_RE.sub("", expr)
 
 
 def _normalize(expr: str) -> str:
@@ -272,48 +501,52 @@ def _normalize(expr: str) -> str:
         return None
 
     # Remove enclosing `\text{}`.
-    m = re.search(r"^\\text\{(?P<text>.+?)\}", expr)
-    if m is not None:
-        expr = m.group("text")
+    if expr.startswith("\\text{"):
+        m = _TEXT_PREFIX_RE.search(expr)
+        if m is not None:
+            expr = m.group("text")
 
-    expr = expr.replace("\\%", "%")
-    expr = expr.replace("\\$", "$")
-    expr = expr.replace("$", "")
-    expr = expr.replace("%", "")
-    expr = expr.replace(" or ", " , ")
-    expr = expr.replace(" and ", " , ")
+    if "%" in expr:
+        expr = expr.replace("\\%", "%").replace("%", "")
+    if "$" in expr:
+        expr = expr.replace("\\$", "$").replace("$", "")
+    if " or " in expr:
+        expr = expr.replace(" or ", " , ")
+    if " and " in expr:
+        expr = expr.replace(" and ", " , ")
 
-    expr = expr.replace("million", "*10^6")
-    expr = expr.replace("billion", "*10^9")
-    expr = expr.replace("trillion", "*10^12")
+    if "million" in expr:
+        expr = expr.replace("million", "*10^6")
+    if "billion" in expr:
+        expr = expr.replace("billion", "*10^9")
+    if "trillion" in expr:
+        expr = expr.replace("trillion", "*10^12")
 
-    for unit in [
-        "degree",
-        "cm",
-        "centimeter",
-        "meter",
-        "mile",
-        "second",
-        "minute",
-        "hour",
-        "day",
-        "week",
-        "month",
-        "year",
-        "foot",
-        "feet",
-        "inch",
-        "yard",
-    ]:
-        expr = re.sub(rf"{unit}(es)?(s)? *(\^[0-9]+)?", "", expr)
-    expr = re.sub(r"\^ *\\circ", "", expr)
+    if _ANY_UNIT_RE.search(expr) is not None:
+        for unit, pat in _UNIT_REGEXES:
+            if unit in expr:
+                expr = pat.sub("", expr)
+    if "\\circ" in expr:
+        expr = _CIRC_RE.sub("", expr)
 
     if len(expr) > 0 and expr[0] == "{" and expr[-1] == "}":
         expr = expr[1:-1]
 
-    expr = re.sub(",\\\\! *", "", expr)
-    if _is_float(expr) and _is_int(float(expr)):
-        expr = str(int(round(float(expr))))
+    if "\\!" in expr:
+        expr = _COMMA_BANG_RE.sub("", expr)
+
+    try:
+        fval = float(expr)
+    except ValueError:
+        pass
+    else:
+        try:
+            rval = round(fval)
+            if abs(fval - rval) <= 1e-7:
+                expr = str(int(rval))
+        except (OverflowError, ValueError):
+            pass
+
     if "\\" in expr:
         try:
             expr = _parse_latex(expr)
@@ -321,29 +554,41 @@ def _normalize(expr: str) -> str:
             pass
 
     # edge case with mixed numbers and negative signs
-    expr = re.sub("- *", "-", expr)
+    if "-" in expr:
+        expr = _MINUS_SPACE_RE.sub("-", expr)
 
-    expr = _inject_implicit_mixed_number(expr)
-    expr = expr.replace(" ", "")
+    if " " in expr:
+        expr = _MIXED_NUMBER_RE.sub("\\1+\\2", expr)
+        expr = expr.replace(" ", "")
 
     # if we somehow still have latex braces here, just drop them
-    expr = expr.replace("{", "")
-    expr = expr.replace("}", "")
+    if "{" in expr:
+        expr = expr.replace("{", "")
+    if "}" in expr:
+        expr = expr.replace("}", "")
 
     # don't be case sensitive for text answers
-    expr = expr.lower()
+    if not expr.islower():
+        expr = expr.lower()
 
-    if _str_is_int(expr):
-        expr = str(_str_to_int(expr))
+    cleaned = _strip_properly_formatted_commas(expr)
+    try:
+        fval = float(cleaned)
+        rval = round(fval)
+        if abs(fval - rval) <= 1e-7:
+            expr = str(int(rval))
+    except (ValueError, OverflowError):
+        pass
 
     return expr
 
 
 def count_unknown_letters_in_expr(expr: str):
-    expr = expr.replace("sqrt", "")
-    expr = expr.replace("frac", "")
-    letters_in_expr = set([x for x in expr if x.isalpha()])
-    return len(letters_in_expr)
+    if "sqrt" in expr:
+        expr = expr.replace("sqrt", "")
+    if "frac" in expr:
+        expr = expr.replace("frac", "")
+    return len({x for x in expr if x.isalpha()})
 
 
 def should_allow_eval(expr: str):
@@ -438,10 +683,12 @@ def split_tuple(expr: str):
     """
     Split the elements in a tuple/interval, while handling well-formatted commas in large numbers
     """
-    expr = _strip_properly_formatted_commas(expr)
     if len(expr) == 0:
         return []
-    if len(expr) > 2 and expr[0] in TUPLE_CHARS and expr[-1] in TUPLE_CHARS and all([ch not in expr[1:-1] for ch in TUPLE_CHARS]):
+    if "," not in expr:
+        return [expr]
+    expr = _strip_properly_formatted_commas(expr)
+    if len(expr) > 2 and expr[0] in TUPLE_CHARS and expr[-1] in TUPLE_CHARS and all(ch not in expr[1:-1] for ch in TUPLE_CHARS):
         elems = [elem.strip() for elem in expr[1:-1].split(",")]
     else:
         elems = [expr]
@@ -450,18 +697,42 @@ def split_tuple(expr: str):
 
 def last_boxed_only_string(string):
     idx = string.rfind("\\boxed")
+    prefix_len = 6
     if idx < 0:
         idx = string.rfind("\\fbox")
         if idx < 0:
             return None
+        prefix_len = 5
+
+    brace_pos = idx + prefix_len
+    if brace_pos < len(string) and string[brace_pos] == "{":
+        pos = brace_pos + 1
+        num_open = 1
+        n = len(string)
+        find_open = string.find
+        while pos < n:
+            next_open = find_open("{", pos)
+            next_close = find_open("}", pos)
+            if next_close < 0:
+                return None
+            if next_open != -1 and next_open < next_close:
+                num_open += 1
+                pos = next_open + 1
+            else:
+                num_open -= 1
+                if num_open == 0:
+                    return string[idx : next_close + 1]
+                pos = next_close + 1
+        return None
 
     i = idx
     right_brace_idx = None
     num_left_braces_open = 0
-    while i < len(string):
+    n = len(string)
+    while i < n:
         if string[i] == "{":
             num_left_braces_open += 1
-        if string[i] == "}":
+        elif string[i] == "}":
             num_left_braces_open -= 1
             if num_left_braces_open == 0:
                 right_brace_idx = i
@@ -469,21 +740,15 @@ def last_boxed_only_string(string):
         i += 1
 
     if right_brace_idx is None:
-        retval = None
-    else:
-        retval = string[idx : right_brace_idx + 1]
-
-    return retval
+        return None
+    return string[idx : right_brace_idx + 1]
 
 
 def remove_boxed(s):
     left = "\\boxed{"
-    try:
-        assert s[: len(left)] == left
-        assert s[-1] == "}"
+    if isinstance(s, str) and s.startswith(left) and s.endswith("}"):
         return s[len(left) : -1]
-    except Exception:
-        return None
+    return None
 
 
 def extract_boxed_answer(solution: str) -> str:
@@ -541,10 +806,18 @@ def grade_answer_mathd(given_answer: str, ground_truth: str) -> bool:
 
 
 def extract_answer(passage: str) -> str | None:
-    if "<|begin_of_box|>" in passage and "<|end_of_box|>" in passage:
-        matches = re.findall(r"<\|begin_of_box\|>([\s\S]*?)<\|end_of_box\|>", passage)
-        if matches:
-            return matches[-1].strip()
+    begin_tag = "<|begin_of_box|>"
+    end_tag = "<|end_of_box|>"
+    first_begin = passage.find(begin_tag)
+    if first_begin >= 0:
+        last_end = passage.rfind(end_tag)
+        content_start = first_begin + len(begin_tag)
+        if last_end >= content_start:
+            if passage.find(end_tag, content_start, last_end) == -1 and passage.find(begin_tag, content_start, last_end) == -1:
+                return passage[content_start:last_end].strip()
+            matches = _BOX_TAG_RE.findall(passage)
+            if matches:
+                return matches[-1].strip()
     if "\\boxed" in passage:
         return extract_boxed_answer(passage)
     return None
