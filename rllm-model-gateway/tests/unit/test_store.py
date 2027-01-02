@@ -112,6 +112,67 @@ class TestListSessions:
         assert sessions == []
 
 
+class TestDeleteSessionEdgeCases:
+    @pytest.mark.asyncio
+    async def test_delete_shared_trace_preserves_other_session(self, store):
+        await store.store_trace("t1", "s1", {"v": 1})
+        await store.store_trace("t2", "s1", {"v": 2})
+        await store.store_trace("t1", "s2", {"v": 10})
+
+        # Deleting s1 removes exclusive t2, keeps shared t1 for s2
+        deleted_s1 = await store.delete_session("s1")
+        assert deleted_s1 == 1
+        assert await store.get_session_traces("s1") == []
+        assert await store.get_trace("t2") is None
+        t1 = await store.get_trace("t1")
+        assert t1 is not None and t1["v"] == 10
+        s2_traces = await store.get_session_traces("s2")
+        assert len(s2_traces) == 1 and s2_traces[0]["v"] == 10
+
+        # Deleting s2 now removes the last reference to t1
+        deleted_s2 = await store.delete_session("s2")
+        assert deleted_s2 == 1
+        assert await store.get_trace("t1") is None
+        assert await store.get_session_traces("s2") == []
+
+    @pytest.mark.asyncio
+    async def test_overwrite_same_session_does_not_double_refcount(self, store):
+        await store.store_trace("t1", "s1", {"v": 1})
+        await store.store_trace("t1", "s1", {"v": 2})
+        await store.store_trace("t1", "s2", {"v": 3})
+
+        # Deleting s1 must still see refcount=1 (held by s2), not 0
+        assert await store.delete_session("s1") == 0
+        assert (await store.get_trace("t1")) == {"v": 3}
+        assert await store.delete_session("s2") == 1
+        assert await store.get_trace("t1") is None
+
+    @pytest.mark.asyncio
+    async def test_delete_then_reinsert_same_trace_id(self):
+        mem = MemoryTraceStore()
+        await mem.store_trace("t1", "s1", {"v": 1})
+        assert await mem.delete_session("s1") == 1
+        assert mem._traces == {}
+        assert mem._timestamps == {}
+        assert mem._trace_ref_count == {}
+        assert mem._session_index == {}
+
+        await mem.store_trace("t1", "s1", {"v": 2})
+        assert await mem.get_trace("t1") == {"v": 2}
+        assert await mem.delete_session("s1") == 1
+
+    @pytest.mark.asyncio
+    async def test_get_session_traces_limit_and_since(self, store):
+        await store.store_trace("t0", "s1", {"i": 0})
+        t_first = (await store.list_sessions())[0]["first_trace_at"]
+        await store.store_trace("t1", "s1", {"i": 1})
+        await store.store_trace("t2", "s1", {"i": 2})
+
+        assert await store.get_session_traces("s1", limit=0) == []
+        assert [r["i"] for r in await store.get_session_traces("s1", limit=2)] == [0, 1]
+        assert [r["i"] for r in await store.get_session_traces("s1", since=t_first, limit=1)] == [0]
+
+
 class TestFlush:
     @pytest.mark.asyncio
     async def test_flush_no_error(self, store):
