@@ -243,3 +243,70 @@ class TestExtractNewMessages:
             {"role": "tool", "content": "result"},
             {"role": "user", "content": "thanks"},
         ]
+
+
+class TestPrefixSnapshotEdgeCases:
+    def test_detects_in_place_mutation_of_tracked_messages(self):
+        from rllm_model_gateway.token_accumulator import TokenAccumulator
+
+        acc = TokenAccumulator(renderer=_MockRenderer())
+        messages = [
+            {"role": "system", "content": "sys"},
+            {
+                "role": "assistant",
+                "content": "calling",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        ]
+        acc.ingest_turn([1, 2], [3])
+        acc.update_prefix(messages)
+
+        # Mutate the caller's list/dicts in place; snapshot must stay unaffected.
+        messages[2]["content"] = "tampered"
+        messages.append({"role": "user", "content": "next"})
+        assert acc.is_cumulative(messages) is False
+
+    def test_ignores_dict_key_order_and_distinguishes_json_types(self):
+        from rllm_model_gateway.token_accumulator import TokenAccumulator
+
+        acc = TokenAccumulator(renderer=_MockRenderer())
+        base = [
+            {"role": "user", "content": "hi", "meta": {"a": 1, "b": True, "c": 1.0, "d": None}},
+        ]
+        acc.ingest_turn([1], [2])
+        acc.update_prefix(base)
+
+        # Reordered keys at both top level and nested dict must still match.
+        reordered = [
+            {"meta": {"d": None, "c": 1.0, "b": True, "a": 1}, "content": "hi", "role": "user"},
+            {"role": "assistant", "content": "ok"},
+        ]
+        assert acc.is_cumulative(reordered) is True
+
+        # Type changes that json.dumps distinguishes (1 vs True vs 1.0) must diverge.
+        for mutated_meta in (
+            {"a": True, "b": True, "c": 1.0, "d": None},
+            {"a": 1.0, "b": True, "c": 1.0, "d": None},
+            {"a": 1, "b": 1, "c": 1.0, "d": None},
+            {"a": 1, "b": True, "c": 1, "d": None},
+        ):
+            divergent = [
+                {"role": "user", "content": "hi", "meta": mutated_meta},
+                {"role": "assistant", "content": "ok"},
+            ]
+            assert acc.is_cumulative(divergent) is False
+
+    def test_update_prefix_rebuilds_when_history_diverges_without_reset(self):
+        from rllm_model_gateway.token_accumulator import TokenAccumulator, _messages_fingerprint
+
+        acc = TokenAccumulator(renderer=_MockRenderer())
+        acc.ingest_turn([1], [2])
+        acc.update_prefix([{"role": "user", "content": "old"}])
+
+        # Divergent update replaces snapshot cleanly and updates lazy fingerprint.
+        new_msgs = [{"role": "user", "content": "replaced"}]
+        acc.update_prefix(new_msgs)
+        assert acc.message_count == 1
+        assert acc._prefix_fingerprint == _messages_fingerprint(new_msgs)
+        assert acc.is_cumulative(new_msgs + [{"role": "assistant", "content": "new"}]) is True
