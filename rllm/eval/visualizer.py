@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
 import re
 import socketserver
 import threading
@@ -35,6 +36,9 @@ from typing import Any
 
 
 _TIMESTAMP_RE = re.compile(r"_(\d{8}_\d{6})$")
+_INDEX_ROUTE_RE = re.compile(r"^/api/runs/([^/]+)/index$")
+_EPISODE_ROUTE_RE = re.compile(r"^/api/runs/([^/]+)/episodes/([^/]+)$")
+_JSON_ENCODE = json.JSONEncoder(ensure_ascii=False, default=str).encode
 
 
 def _resolve_episodes_dir(run_dir: Path) -> Path:
@@ -44,13 +48,11 @@ def _resolve_episodes_dir(run_dir: Path) -> Path:
     return run_dir
 
 
-def _load_meta(run_dir: Path) -> dict[str, Any]:
-    meta_path = run_dir / "meta.json"
-    if not meta_path.is_file():
-        return {}
+def _load_meta(run_dir: Path | str) -> dict[str, Any]:
     try:
-        with open(meta_path, encoding="utf-8") as f:
-            return json.load(f)
+        with open(os.path.join(run_dir, "meta.json"), "rb") as f:
+            data = json.loads(f.read())
+            return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -67,54 +69,78 @@ def _parse_run_timestamp(run_id: str) -> str | None:
         return None
 
 
+def _load_agg_results(run_path: str, root_str: str, run_id: str) -> dict[str, Any]:
+    """Load aggregate results JSON, preferring ``<run>/results.json`` over legacy sibling."""
+    try:
+        with open(os.path.join(run_path, "results.json"), "rb") as f:
+            data = json.loads(f.read())
+            return data if isinstance(data, dict) else {}
+    except OSError:
+        pass
+    except Exception:
+        return {}
+    try:
+        with open(os.path.join(root_str, f"{run_id}.json"), "rb") as f:
+            data = json.loads(f.read())
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def _scan_runs(root: Path) -> list[dict[str, Any]]:
     """Discover all eval runs under ``root``.
 
     A run is a subdirectory with an ``episodes/`` folder. The aggregate
     :class:`EvalResult` JSON sits next to it as ``<run_id>.json``.
     """
-    if not root.is_dir():
+    try:
+        with os.scandir(root) as root_it:
+            run_entries = sorted((e for e in root_it if e.is_dir()), key=lambda e: e.name)
+    except (FileNotFoundError, NotADirectoryError, OSError):
         return []
 
+    if not run_entries:
+        return []
+
+    root_str = os.fspath(root)
     out: list[dict[str, Any]] = []
-    for run_dir in sorted(root.iterdir()):
-        if not run_dir.is_dir():
+    ts_search = _TIMESTAMP_RE.search
+
+    for entry in run_entries:
+        run_path = entry.path
+        episodes_path = os.path.join(run_path, "episodes")
+        try:
+            with os.scandir(episodes_path) as ep_it:
+                n_episodes = 0
+                for ep in ep_it:
+                    name = ep.name
+                    if name.startswith("episode_") and name.endswith(".json"):
+                        n_episodes += 1
+        except (FileNotFoundError, NotADirectoryError, OSError):
             continue
-        episodes_dir = run_dir / "episodes"
-        if not episodes_dir.is_dir():
-            continue
 
-        run_id = run_dir.name
-        meta = _load_meta(run_dir)
-
-        # Aggregate result JSON: prefer ``<run_dir>/results.json`` (the
-        # current layout), fall back to the legacy sibling
-        # ``<root>/<run_id>.json`` so older runs still scan correctly.
-        agg_path = run_dir / "results.json"
-        if not agg_path.is_file():
-            legacy = root / f"{run_id}.json"
-            agg_path = legacy if legacy.is_file() else agg_path
-        agg: dict[str, Any] = {}
-        if agg_path.is_file():
-            try:
-                with open(agg_path, encoding="utf-8") as f:
-                    agg = json.load(f)
-            except Exception:
-                agg = {}
-
-        n_episodes = sum(1 for _ in episodes_dir.glob("episode_*.json"))
+        run_id = entry.name
+        meta = _load_meta(run_path)
+        agg = _load_agg_results(run_path, root_str, run_id)
 
         # Status: completed if aggregate exists, else "incomplete".
         status = "completed" if agg else "incomplete"
 
-        created_at = _parse_run_timestamp(run_id)
+        ts_match = ts_search(run_id)
+        if ts_match is not None:
+            try:
+                created_at = datetime.strptime(ts_match.group(1), "%Y%m%d_%H%M%S").replace(tzinfo=timezone.utc).isoformat()
+            except ValueError:
+                created_at = None
+        else:
+            created_at = None
+
         if created_at is None:
             try:
-                created_at = datetime.fromtimestamp(run_dir.stat().st_mtime, tz=timezone.utc).isoformat()
+                created_at = datetime.fromtimestamp(entry.stat().st_mtime, tz=timezone.utc).isoformat()
             except Exception:
                 created_at = None
 
-        ts_match = _TIMESTAMP_RE.search(run_id)
         out.append(
             {
                 "id": run_id,
@@ -140,28 +166,52 @@ def _scan_runs(root: Path) -> list[dict[str, Any]]:
 
 def _build_episode_index(episodes_dir: Path) -> list[dict[str, Any]]:
     """Read just the headline fields from every episode file in a run."""
-    index = []
-    for path in sorted(episodes_dir.glob("episode_*.json")):
+    try:
+        with os.scandir(episodes_dir) as it:
+            files = sorted(
+                ((e.name, e.path) for e in it if e.name.startswith("episode_") and e.name.endswith(".json")),
+                key=lambda item: item[0],
+            )
+    except (FileNotFoundError, NotADirectoryError, OSError):
+        return []
+
+    index: list[dict[str, Any]] = []
+    loads = json.loads
+    for fname, fpath in files:
         try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
+            with open(fpath, "rb") as f:
+                data = loads(f.read())
         except Exception:
             continue
-        task = data.get("task") if isinstance(data.get("task"), dict) else {}
-        n_steps = sum(len(t.get("steps") or []) for t in (data.get("trajectories") or []))
-        rewards = [t.get("reward") for t in (data.get("trajectories") or []) if t.get("reward") is not None]
-        avg_reward = sum(rewards) / len(rewards) if rewards else None
+        if not isinstance(data, dict):
+            continue
+        task = data.get("task")
+        if type(task) is not dict and not isinstance(task, dict):
+            task = {}
+        trajectories = data.get("trajectories") or ()
+        n_steps = 0
+        reward_sum = 0.0
+        reward_count = 0
+        for t in trajectories:
+            steps = t.get("steps")
+            if steps:
+                n_steps += len(steps)
+            r = t.get("reward")
+            if r is not None:
+                reward_sum += r
+                reward_count += 1
+        avg_reward = reward_sum / reward_count if reward_count else None
         index.append(
             {
-                "filename": path.name,
+                "filename": fname,
                 "eval_idx": data.get("eval_idx"),
-                "task_id": task.get("id") if isinstance(task, dict) else None,
+                "task_id": task.get("id"),
                 "is_correct": data.get("is_correct"),
                 "termination_reason": data.get("termination_reason"),
-                "n_trajectories": len(data.get("trajectories") or []),
+                "n_trajectories": len(trajectories),
                 "n_steps": n_steps,
                 "reward": avg_reward,
-                "instruction_preview": _preview(task.get("instruction") if isinstance(task, dict) else None),
+                "instruction_preview": _preview(task.get("instruction")),
             }
         )
     return index
@@ -170,9 +220,27 @@ def _build_episode_index(episodes_dir: Path) -> list[dict[str, Any]]:
 def _preview(value: Any, limit: int = 140) -> str:
     if value is None:
         return ""
-    s = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
-    s = " ".join(s.split())
-    return s[: limit - 1] + "…" if len(s) > limit else s
+    s = value if type(value) is str else (value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str))
+    if limit <= 0:
+        collapsed = " ".join(s.split())
+        return collapsed[: limit - 1] + "…" if len(collapsed) > limit else collapsed
+    if len(s) <= limit:
+        return " ".join(s.split())
+    # Fast path for long dense ASCII strings (code/JSON/base64/URLs) via C memchr.
+    if len(s) > 256 and s[0] > " " and s.isascii() and s.find(" ") == -1 and s.find("\n") == -1 and s.find("\t") == -1 and s.find("\r") == -1 and s.find("\x0b") == -1 and s.find("\x0c") == -1:
+        return s[: limit - 1] + "…"
+    parts = s.split(None, limit)
+    if not parts:
+        return ""
+    if len(parts) <= limit:
+        collapsed = " ".join(parts)
+        return collapsed[: limit - 1] + "…" if len(collapsed) > limit else collapsed
+    buf = " ".join(parts[:-1])
+    if len(buf) >= limit:
+        return buf[: limit - 1] + "…"
+    need = limit - len(buf)
+    first_tok = parts[-1].split(None, 1)[0]
+    return buf + " " + first_tok[: need - 1] + "…"
 
 
 # --------------------------------------------------------------------------- #
@@ -834,7 +902,7 @@ def _render_html(root_path: Path, runs: list[dict], preselect: str | None) -> st
         _PAGE_HTML.replace("__TITLE__", title)
         .replace("__ROOT_PATH__", str(root_path))
         .replace("__ROOT_PATH_JSON__", json.dumps(str(root_path)))
-        .replace("__RUNS_JSON__", json.dumps(runs, ensure_ascii=False))
+        .replace("__RUNS_JSON__", _JSON_ENCODE(runs))
         .replace("__PRESELECT__", json.dumps(preselect))
     )
 
@@ -882,7 +950,7 @@ def _make_handler(root_path: Path, html_factory):
             pass
 
         def _send_json(self, code: int, payload: Any) -> None:
-            body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+            body = _JSON_ENCODE(payload).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -918,7 +986,7 @@ def _make_handler(root_path: Path, html_factory):
             if path == "/api/runs":
                 return self._send_json(200, _scan_runs(root_path))
 
-            m = re.match(r"^/api/runs/([^/]+)/index$", path)
+            m = _INDEX_ROUTE_RE.match(path)
             if m:
                 run_id = m.group(1)
                 if not _is_safe_run_id(run_id):
@@ -931,7 +999,7 @@ def _make_handler(root_path: Path, html_factory):
                     return self.send_error(404, "Run not found")
                 return self._send_json(200, _build_episode_index(episodes_dir))
 
-            m = re.match(r"^/api/runs/([^/]+)/episodes/([^/]+)$", path)
+            m = _EPISODE_ROUTE_RE.match(path)
             if m:
                 run_id, fname = m.group(1), m.group(2)
                 if not _is_safe_run_id(run_id) or not safe_file.match(fname):
