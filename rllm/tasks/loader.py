@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import json
 import logging
+import mimetypes
 import os
-from collections.abc import Iterator
+import re
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -38,6 +40,16 @@ from rllm.types import Task
 logger = logging.getLogger(__name__)
 
 _VLM_IMAGE_DATA_URI_CACHE_SIZE = int(os.environ.get("RLLM_VLM_IMAGE_CACHE_SIZE", "256"))
+_PLACEHOLDER_RE = re.compile(r"\{\{\s*(\w+)\s*\}\}")
+_CHOICE_LETTERS: tuple[str, ...] = tuple(chr(ord("A") + i) for i in range(26))
+_COMMON_IMAGE_MIMES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+}
 
 
 @dataclass
@@ -119,12 +131,14 @@ def _load_data_dataset(
     """Materialised-style dataset: jsonl rows + shared verifier."""
     data_file = _resolve_data_file(path, config)
 
-    instruction_field, metadata_fields = _read_dataset_meta(path)
-    category = _read_dataset_category(path)
+    instruction_field, metadata_fields, category = _read_dataset_header(path)
+    render_row = _compile_instruction_renderer(path, instruction_field)
+    is_vlm = category == "vlm"
+
     tasks: list[Task] = []
     for idx, row in enumerate(_iter_jsonl(data_file)):
-        text = _render_instruction(path, row, instruction_field)
-        if category == "vlm":
+        text = render_row(row)
+        if is_vlm:
             instruction: str | list[dict] = _build_multimodal_instruction(text, row, path)
         else:
             instruction = text
@@ -145,9 +159,11 @@ def _load_data_dataset(
         else:
             task_dataset_dir = path
 
+        raw_id = row.get("id", idx)
+        task_id = raw_id if type(raw_id) is str else str(raw_id)
         tasks.append(
             Task(
-                id=str(row.get("id", idx)),
+                id=task_id,
                 instruction=instruction,
                 metadata=task_metadata,
                 dataset_dir=task_dataset_dir,
@@ -252,34 +268,42 @@ def _resolve_data_file(path: Path, config: DatasetConfig) -> Path:
 
 
 def _iter_jsonl(path: Path) -> Iterator[dict]:
+    loads = json.loads
     with path.open(encoding="utf-8") as f:
         for line in f:
-            line = line.strip()
-            if line:
-                yield json.loads(line)
+            if not line or line.isspace():
+                continue
+            try:
+                yield loads(line)
+            except json.JSONDecodeError:
+                stripped = line.strip()
+                if stripped:
+                    yield loads(stripped)
 
 
 def _load_jsonl(path: Path) -> list[dict]:
     return list(_iter_jsonl(path))
 
 
-def _read_dataset_meta(path: Path) -> tuple[str | None, list[str] | None]:
-    """Read instruction_field and metadata_fields from dataset.toml."""
+def _read_dataset_header(path: Path) -> tuple[str | None, list[str] | None, str | None]:
+    """Read instruction_field, metadata_fields, and category from dataset.toml in a single read."""
     cfg = path / "dataset.toml"
     if not cfg.exists():
-        return None, None
-    raw = tomllib.loads(cfg.read_text())
-    ds = raw.get("dataset", {})
-    return ds.get("instruction_field"), ds.get("metadata_fields")
+        return None, None, None
+    ds = tomllib.loads(cfg.read_text()).get("dataset", {})
+    return ds.get("instruction_field"), ds.get("metadata_fields"), ds.get("category")
+
+
+def _read_dataset_meta(path: Path) -> tuple[str | None, list[str] | None]:
+    """Read instruction_field and metadata_fields from dataset.toml."""
+    instruction_field, metadata_fields, _ = _read_dataset_header(path)
+    return instruction_field, metadata_fields
 
 
 def _read_dataset_category(path: Path) -> str | None:
     """Read the ``category`` field from dataset.toml (e.g. ``"vlm"``)."""
-    cfg = path / "dataset.toml"
-    if not cfg.exists():
-        return None
-    raw = tomllib.loads(cfg.read_text())
-    return raw.get("dataset", {}).get("category")
+    _, _, category = _read_dataset_header(path)
+    return category
 
 
 @dataclass(frozen=True)
@@ -346,16 +370,16 @@ def _build_multimodal_instruction(text: str, row: dict, bench_dir: Path) -> list
     are encoded lazily when the content list is consumed, avoiding eager
     base64 copies for every loaded task.
     """
-    import mimetypes
-
     image_refs: list[_ImageRef] = []
     seen: set[str] = set()
+    common_mimes = _COMMON_IMAGE_MIMES
     for value in row.values():
-        candidates: list[str] = []
         if isinstance(value, str):
             candidates = [value]
         elif isinstance(value, list):
             candidates = [v for v in value if isinstance(v, str)]
+        else:
+            continue
         for cand in candidates:
             if not cand.startswith("images/"):
                 continue
@@ -365,11 +389,106 @@ def _build_multimodal_instruction(text: str, row: dict, bench_dir: Path) -> list
             if not file_path.is_file():
                 continue
             seen.add(cand)
-            mime, _ = mimetypes.guess_type(file_path.name)
+            ext = file_path.suffix.lower()
+            mime = common_mimes.get(ext)
             if mime is None:
-                mime = "image/png"
+                mime, _ = mimetypes.guess_type(file_path.name)
+                if mime is None:
+                    mime = "image/png"
             image_refs.append(_ImageRef(path=file_path, mime=mime))
     return _LazyMultimodalInstruction(text, image_refs)
+
+
+def _format_template_value(value: object) -> str:
+    if type(value) is str:
+        return value
+    if isinstance(value, list):
+        return _format_choices(value)
+    return str(value)
+
+
+def _compile_instruction_renderer(path: Path, instruction_field: str | None) -> Callable[[dict], str]:
+    """Read ``instruction.md.tpl`` once and compile a per-row renderer closure."""
+    tpl_path = path / "instruction.md.tpl"
+    if tpl_path.exists():
+        tpl = tpl_path.read_text()
+        try:
+            literals: list[str] = []
+            fields: list[str] = []
+            pos = 0
+            for match in _PLACEHOLDER_RE.finditer(tpl):
+                literals.append(tpl[pos : match.start()])
+                fields.append(match.group(1))
+                pos = match.end()
+            literals.append(tpl[pos:])
+            lit_tuple = tuple(literals)
+            field_tuple = tuple(fields)
+            n_fields = len(field_tuple)
+
+            if n_fields == 0:
+                const_text = lit_tuple[0]
+                return lambda _row: const_text
+
+            if n_fields == 1:
+                l0, l1 = lit_tuple
+                f0 = field_tuple[0]
+
+                def _render_one(row: dict) -> str:
+                    val = row.get(f0, "")
+                    t = type(val)
+                    formatted = val if t is str else (_format_choices(val) if isinstance(val, list) else str(val))
+                    return l0 + formatted + l1
+
+                return _render_one
+
+            if n_fields == 2:
+                l0, l1, l2 = lit_tuple
+                f0, f1 = field_tuple
+
+                def _render_two(row: dict) -> str:
+                    v0 = row.get(f0, "")
+                    v1 = row.get(f1, "")
+                    t0 = type(v0)
+                    t1 = type(v1)
+                    s0 = v0 if t0 is str else (_format_choices(v0) if isinstance(v0, list) else str(v0))
+                    s1 = v1 if t1 is str else (_format_choices(v1) if isinstance(v1, list) else str(v1))
+                    return l0 + s0 + l1 + s1 + l2
+
+                return _render_two
+
+            def _render_many(row: dict) -> str:
+                parts = [lit_tuple[0]]
+                for i in range(n_fields):
+                    parts.append(_format_template_value(row.get(field_tuple[i], "")))
+                    parts.append(lit_tuple[i + 1])
+                return "".join(parts)
+
+            return _render_many
+        except Exception:
+            pass
+
+    if instruction_field:
+
+        def _render_field(row: dict) -> str:
+            if instruction_field in row:
+                val = row[instruction_field]
+                return val if type(val) is str else str(val)
+            if "question" in row:
+                val = row["question"]
+            else:
+                val = row.get("instruction", "")
+            return val if type(val) is str else str(val)
+
+        return _render_field
+
+    def _render_default(row: dict) -> str:
+        if "question" in row:
+            val = row["question"]
+        else:
+            val = row.get("instruction", "")
+        return val if type(val) is str else str(val)
+
+    return _render_default
 
 
 def _render_instruction(path: Path, row: dict, instruction_field: str | None) -> str:
@@ -395,25 +514,13 @@ def _render_simple_template(tpl: str, row: dict) -> str:
     List-valued fields (e.g. MCQ ``choices``) are formatted as a
     lettered block: ``(A) ...\n(B) ...\n...``.
     """
-    import re
-
-    def replace(match: re.Match[str]) -> str:
-        field = match.group(1).strip()
-        value = row.get(field, "")
-        if isinstance(value, list):
-            return _format_choices(value)
-        return str(value)
-
-    return re.sub(r"\{\{\s*(\w+)\s*\}\}", replace, tpl)
+    return _PLACEHOLDER_RE.sub(lambda match: _format_template_value(row.get(match.group(1), "")), tpl)
 
 
 def _format_choices(items: list) -> str:
     """Format a list as a lettered MCQ block: ``(A) ...\n(B) ...``."""
-    lines = []
-    for i, item in enumerate(items):
-        letter = chr(ord("A") + i)
-        lines.append(f"({letter}) {item}")
-    return "\n".join(lines)
+    letters = _CHOICE_LETTERS
+    return "\n".join([f"({letters[i] if i < 26 else chr(65 + i)}) {item}" for i, item in enumerate(items)])
 
 
 def _build_metadata(row: dict, metadata_fields: list[str] | None) -> dict:
@@ -438,9 +545,19 @@ def _default_harness_for(tasks: list[Task]) -> str:
     output and let the verifier score the missing submission. Default to
     ``opencode`` instead.
     """
+    checked: set[Path] = set()
     for task in tasks:
-        if (task.task_dir / "environment").is_dir() or (task.dataset_dir / "environment").is_dir():
-            return "opencode"
+        if task.sub_dir:
+            task_dir = task.task_dir
+            if task_dir not in checked:
+                checked.add(task_dir)
+                if (task_dir / "environment").is_dir():
+                    return "opencode"
+        ds_dir = task.dataset_dir
+        if ds_dir not in checked:
+            checked.add(ds_dir)
+            if (ds_dir / "environment").is_dir():
+                return "opencode"
     return "react"
 
 
