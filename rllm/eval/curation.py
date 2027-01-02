@@ -21,10 +21,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass, field
+from operator import itemgetter
 from pathlib import Path
-from statistics import mean
 
 from rllm import paths
 from rllm.eval.filter_dsl import FilterError, compile_filter
@@ -85,7 +86,7 @@ class CurationStats:
 # ---------------------------------------------------------------------------
 
 
-@dataclass
+@dataclass(slots=True)
 class _AttemptRef:
     run_id: str
     eval_idx: int
@@ -95,7 +96,7 @@ class _AttemptRef:
     reward: float
     signals: dict
     error: str | None
-    episode_path: Path | None
+    episode_path: str | Path | None
 
 
 @dataclass
@@ -112,11 +113,15 @@ class AttemptGroup:
 
     @property
     def n_correct(self) -> int:
-        return sum(1 for a in self.attempts if a.is_correct)
+        n_corr = 0
+        for a in self.attempts:
+            if a.is_correct:
+                n_corr += 1
+        return n_corr
 
     @property
     def solved(self) -> bool:
-        return self.n_correct > 0
+        return any(a.is_correct for a in self.attempts)
 
     @property
     def _scores(self) -> list[float]:
@@ -124,15 +129,36 @@ class AttemptGroup:
 
     @property
     def avg(self) -> float:
-        return mean(self._scores) if self.attempts else 0.0
+        attempts = self.attempts
+        n = len(attempts)
+        if n == 0:
+            return 0.0
+        total = 0.0
+        for a in attempts:
+            total += a.score
+        return total / n
 
     @property
     def best(self) -> float:
-        return max(self._scores) if self.attempts else 0.0
+        attempts = self.attempts
+        if not attempts:
+            return 0.0
+        best_val = attempts[0].score
+        for a in attempts[1:]:
+            if a.score > best_val:
+                best_val = a.score
+        return best_val
 
     @property
     def worst(self) -> float:
-        return min(self._scores) if self.attempts else 0.0
+        attempts = self.attempts
+        if not attempts:
+            return 0.0
+        worst_val = attempts[0].score
+        for a in attempts[1:]:
+            if a.score < worst_val:
+                worst_val = a.score
+        return worst_val
 
     def _at(self, name: str, k: int) -> float:
         """Accessor for ``name@k`` filter forms."""
@@ -147,14 +173,48 @@ class AttemptGroup:
         raise FilterError(f"Unknown metric {name!r} in '{name}@{k}'. Use pass@k, avg@k, best@k, or worst@k.")
 
     def filter_namespace(self) -> dict:
+        attempts = self.attempts
+        n = len(attempts)
+        if n == 0:
+            avg_val = 0.0
+            best_val = 0.0
+            worst_val = 0.0
+            n_corr = 0
+        else:
+            total = 0.0
+            n_corr = 0
+            best_val = attempts[0].score
+            worst_val = best_val
+            for a in attempts:
+                s = a.score
+                total += s
+                if s > best_val:
+                    best_val = s
+                elif s < worst_val:
+                    worst_val = s
+                if a.is_correct:
+                    n_corr += 1
+            avg_val = total / n
+
+        def _at_cached(name: str, k: int) -> float:
+            if name == "pass":
+                return _pass_at_k([(n, n_corr)], k)
+            if name == "avg":
+                return avg_val
+            if name == "best":
+                return best_val
+            if name == "worst":
+                return worst_val
+            raise FilterError(f"Unknown metric {name!r} in '{name}@{k}'. Use pass@k, avg@k, best@k, or worst@k.")
+
         return {
-            "avg": self.avg,
-            "best": self.best,
-            "worst": self.worst,
-            "solved": self.solved,
-            "n": self.n,
-            "n_correct": self.n_correct,
-            "_at": self._at,
+            "avg": avg_val,
+            "best": best_val,
+            "worst": worst_val,
+            "solved": n_corr > 0,
+            "n": n,
+            "n_correct": n_corr,
+            "_at": _at_cached,
         }
 
 
@@ -187,14 +247,19 @@ def _resolve_run_dir(ref: str | Path) -> Path:
     raise CurationError(f"No eval run found at {ref!r} (looked for results.json in {p} and {cand}).")
 
 
-def _index_episodes(episodes_dir: Path) -> dict[int, tuple[Path, str]]:
-    out: dict[int, tuple[Path, str]] = {}
-    if not episodes_dir.is_dir():
+def _index_episodes(episodes_dir: Path) -> dict[int, tuple[str, str]]:
+    out: dict[int, tuple[str, str]] = {}
+    try:
+        with os.scandir(episodes_dir) as it:
+            match = _EP_RE.match
+            for entry in it:
+                name = entry.name
+                if name.endswith(".json"):
+                    m = match(name)
+                    if m is not None:
+                        out[int(m.group(1))] = (entry.path, m.group(2))
+    except (FileNotFoundError, NotADirectoryError, OSError):
         return out
-    for f in episodes_dir.iterdir():
-        m = _EP_RE.match(f.name)
-        if m:
-            out[int(m.group(1))] = (f, m.group(2))
     return out
 
 
@@ -237,7 +302,11 @@ def _build_groups(runs: list[_RunData], metric: str) -> list[AttemptGroup]:
                 error=item.error,
                 episode_path=path,
             )
-            groups.setdefault(key, AttemptGroup(task_id=key, metric=metric)).attempts.append(ref)
+            group = groups.get(key)
+            if group is None:
+                group = AttemptGroup(task_id=key, metric=metric)
+                groups[key] = group
+            group.attempts.append(ref)
     return list(groups.values())
 
 
@@ -248,25 +317,53 @@ def _build_groups(runs: list[_RunData], metric: str) -> list[AttemptGroup]:
 
 def _clean_message(m: dict) -> dict | None:
     """Normalize one chat-completion message; drop empties (no content/tool_calls)."""
-    if not isinstance(m, dict):
+    if type(m) is not dict and not isinstance(m, dict):
         return None
-    role = m.get("role")
+    if len(m) == 2:
+        try:
+            role = m["role"]
+            content = m["content"]
+        except KeyError:
+            pass
+        else:
+            if not role:
+                return None
+            ct = type(content)
+            if ct is str:
+                return {"role": role, "content": content} if (content and not content.isspace()) else None
+            if ct is list:
+                return {"role": role, "content": content} if content else None
+            if content is None:
+                return None
+            norm = str(content)
+            return {"role": role, "content": norm} if (norm and not norm.isspace()) else None
+    get = m.get
+    role = get("role")
     if not role:
         return None
-    content = m.get("content")
-    if isinstance(content, str | list):
+    content = get("content")
+    ct = type(content)
+    if ct is str or ct is list:
         norm = content
     elif content is None:
         norm = ""
+        ct = str
     else:
         norm = str(content)
-    out = {"role": role, "content": norm}
-    for k in ("tool_calls", "tool_call_id", "name"):
-        if m.get(k) is not None:
-            out[k] = m[k]
-    has_text = bool(norm.strip()) if isinstance(norm, str) else bool(norm)
-    if not (has_text or out.get("tool_calls")):
+        ct = str
+    tc = get("tool_calls")
+    has_text = (bool(norm) and not norm.isspace()) if ct is str else bool(norm)
+    if not (has_text or tc):
         return None
+    out: dict = {"role": role, "content": norm}
+    if tc is not None:
+        out["tool_calls"] = tc
+    tcid = get("tool_call_id")
+    if tcid is not None:
+        out["tool_call_id"] = tcid
+    name = get("name")
+    if name is not None:
+        out["name"] = name
     return out
 
 
@@ -277,11 +374,11 @@ def _episode_to_messages(episode: dict, trajectory_name: str | None) -> list[dic
     matching how eval scores trajectories. Returns ``None`` if no usable
     (>=2-turn) conversation is found.
     """
-    trajs = episode.get("trajectories") or []
+    trajs = episode.get("trajectories")
     if not trajs:
         return None
-    traj = None
     if trajectory_name:
+        traj = None
         for t in trajs:
             if t.get("name") == trajectory_name:
                 traj = t
@@ -290,29 +387,37 @@ def _episode_to_messages(episode: dict, trajectory_name: str | None) -> list[dic
             return None
     else:
         traj = trajs[0]
-    steps = traj.get("steps") or []
+    steps = traj.get("steps")
+    if not steps:
+        return None
+    clean_msg = _clean_message
     for step in reversed(steps):
         cc = step.get("chat_completions")
         if cc:
-            clean = [c for c in (_clean_message(m) for m in cc) if c is not None]
+            clean = [c for m in cc if (c := clean_msg(m)) is not None]
             if len(clean) >= 2:
                 return clean
     return None
 
 
 def _load_messages(ref: _AttemptRef, trajectory_name: str | None) -> list[dict] | None:
-    if ref.episode_path is None or not ref.episode_path.is_file():
+    path = ref.episode_path
+    if not path:
         return None
     try:
-        with open(ref.episode_path, encoding="utf-8") as f:
-            episode = json.load(f)
+        with open(path, "rb") as f:
+            episode = json.loads(f.read())
     except (OSError, json.JSONDecodeError):
         return None
     return _episode_to_messages(episode, trajectory_name)
 
 
 def _content_len(messages: list[dict]) -> int:
-    return sum(len(m["content"]) if isinstance(m.get("content"), str) else len(str(m.get("content"))) for m in messages)
+    total = 0
+    for m in messages:
+        c = m.get("content")
+        total += len(c) if type(c) is str else len(str(c))
+    return total
 
 
 # ---------------------------------------------------------------------------
@@ -348,8 +453,17 @@ def _make_row(ref: _AttemptRef, group: AttemptGroup, messages: list[dict]) -> di
 
 
 def _assistant_signature(messages: list[dict]) -> str:
-    parts = [str(m.get("content", "")) for m in messages if m.get("role") == "assistant"]
-    return hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()
+    h = hashlib.sha256()
+    first = True
+    for m in messages:
+        if m.get("role") == "assistant":
+            if first:
+                first = False
+            else:
+                h.update(b"\x00")
+            c = m.get("content", "")
+            h.update(c.encode("utf-8") if type(c) is str else str(c).encode("utf-8"))
+    return h.hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -393,7 +507,7 @@ def curate(run_dirs: list[str | Path], config: CurationConfig | None = None) -> 
                     stats.rows_skipped_no_messages += 1
                     continue
                 loaded.append((ref, messages, _content_len(messages)))
-            loaded.sort(key=lambda t: t[2])
+            loaded.sort(key=itemgetter(2))
             if config.max_per_task is not None:
                 loaded = loaded[: config.max_per_task]
             rows.extend(_make_row(ref, group, messages) for ref, messages, _ in loaded)
