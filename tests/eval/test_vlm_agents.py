@@ -206,3 +206,23 @@ class TestBuildVLMContent:
         assert content[0]["type"] == "image_url"
         assert content[1]["type"] == "image_url"
         assert content[2]["type"] == "text"
+
+    def test_non_sized_invalid_items_skipped_and_logged_safely(self, caplog):
+        from rllm.eval.vlm_utils import _build_vlm_content
+
+        png = _make_png_bytes()
+        bad_items = [None, 12345, {"path": "img.png"}, bytearray(b"bad"), memoryview(b"raw")]
+        with caplog.at_level("WARNING", logger="rllm.eval.vlm_utils"):
+            content = _build_vlm_content("q", [*bad_items, png])
+
+        assert len(content) == 2
+        assert content[0]["type"] == "image_url"
+        assert content[0]["image_url"]["url"].startswith("data:image/png;base64,")
+        assert content[1] == {"type": "text", "text": "q"}
+
+        messages = [record.getMessage() for record in caplog.records]
+        assert any("<NoneType>" in m for m in messages)
+        assert any("<int>" in m for m in messages)
+        assert any("<dict>" in m for m in messages)
+        assert not any("<1 bytes>" in m for m in messages)
+        assert any("<3 bytes>" in m for m in messages)
