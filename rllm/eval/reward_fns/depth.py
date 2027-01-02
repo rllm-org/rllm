@@ -42,6 +42,42 @@ def evaluate(task: Task, episode: Episode) -> EvalOutput:
     )
 
 
+_UNIT_TO_METERS: dict[str, float] = {
+    "m": 1.0,
+    "meter": 1.0,
+    "meters": 1.0,
+    "metre": 1.0,
+    "metres": 1.0,
+    "cm": 0.01,
+    "centimeter": 0.01,
+    "centimeters": 0.01,
+    "centimetre": 0.01,
+    "centimetres": 0.01,
+    "mm": 0.001,
+    "millimeter": 0.001,
+    "millimeters": 0.001,
+    "millimetre": 0.001,
+    "millimetres": 0.001,
+    "ft": 0.3048,
+    "foot": 0.3048,
+    "feet": 0.3048,
+}
+
+_DEPTH_WITH_UNIT_RE = re.compile(
+    r"(?<![\d\w.])(-?(?:\d+(?:\.\d+)?|\.\d+))\s*(meters?|metres?|centimeters?|centimetres?|millimeters?|millimetres?|feet|foot|ft|cm|mm|m)(?![\w/^²³])",
+    re.IGNORECASE,
+)
+
+_DEPTH_UNITLESS_RE = re.compile(r"(?<![\d\w.])(-?(?:\d+(?:\.\d+)?|\.\d+))(?![\w%]|\.\d)")
+
+
 def _parse_depth(text: str) -> float | None:
-    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:m|meters|metre)?", text)
-    return float(m.group(1)) if m else None
+    unit_match = _DEPTH_WITH_UNIT_RE.search(text)
+    if unit_match:
+        value = float(unit_match.group(1))
+        return value * _UNIT_TO_METERS[unit_match.group(2).lower()]
+
+    unitless_matches = _DEPTH_UNITLESS_RE.findall(text)
+    if unitless_matches:
+        return float(unitless_matches[-1])
+    return None
