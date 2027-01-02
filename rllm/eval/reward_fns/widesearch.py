@@ -84,8 +84,13 @@ def evaluate(task: Task, episode: Episode) -> EvalOutput:
 # ---------------------------------------------------------------------------
 
 
+_SEPARATOR_CELL_RE = re.compile(r"^:?-+:?$")
+
+
 def _normalize(text: str) -> str:
-    text = text.lower().strip()
+    if text is None:
+        return ""
+    text = str(text).lower().strip()
     text = "".join(ch for ch in text if ch not in set(string.punctuation))
     text = re.sub(r"\b(a|an|the)\b", " ", text)
     return " ".join(text.split())
@@ -105,36 +110,68 @@ def _token_f1(pred: str, gold: str) -> float:
     return (2 * prec * rec) / (prec + rec) if (prec + rec) > 0 else 0.0
 
 
+def _split_table_row(line: str) -> list[str]:
+    stripped = line.strip()
+    if not stripped:
+        return []
+    has_leading = stripped.startswith("|")
+    has_trailing = stripped.endswith("|") and not stripped.endswith(r"\|")
+    if has_leading:
+        stripped = stripped[1:]
+    if has_trailing and (has_leading or stripped):
+        stripped = stripped[:-1]
+    if not stripped and (has_leading or has_trailing):
+        return []
+    return [c.strip().replace(r"\|", "|") for c in re.split(r"(?<!\\)\|", stripped)]
+
+
+def _is_separator_row(cells: list[str], expected_cols: int) -> bool:
+    return bool(cells) and len(cells) == expected_cols and all(_SEPARATOR_CELL_RE.match(cell) for cell in cells)
+
+
 def _parse_markdown_table(text: str) -> tuple[list[str], list[dict[str, str]]]:
     lines = text.strip().splitlines()
-    table_lines = [line.strip() for line in lines if "|" in line]
-    if len(table_lines) < 2:
-        return [], []
+    blocks: list[list[str]] = []
+    current_block: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if "|" in stripped:
+            current_block.append(stripped)
+        elif current_block:
+            blocks.append(current_block)
+            current_block = []
+    if current_block:
+        blocks.append(current_block)
 
-    def split_row(line: str) -> list[str]:
-        cells = [c.strip() for c in line.split("|")]
-        if cells and cells[0] == "":
-            cells = cells[1:]
-        if cells and cells[-1] == "":
-            cells = cells[:-1]
-        return cells
-
-    headers = split_row(table_lines[0])
-    if not headers:
-        return [], []
-
-    start = 1
-    if start < len(table_lines) and re.match(r"^[\s|:-]+$", table_lines[start]):
-        start = 2
-
-    rows: list[dict[str, str]] = []
-    for line in table_lines[start:]:
-        cells = split_row(line)
-        if not cells:
+    parsed_tables: list[tuple[list[str], list[dict[str, str]]]] = []
+    for block in blocks:
+        if len(block) < 2:
             continue
-        row = {h: (cells[i] if i < len(cells) else "") for i, h in enumerate(headers)}
-        rows.append(row)
-    return headers, rows
+        for idx in range(len(block) - 1):
+            headers = _split_table_row(block[idx])
+            if not headers or not any(headers):
+                continue
+            sep_cells = _split_table_row(block[idx + 1])
+            if not _is_separator_row(sep_cells, len(headers)):
+                continue
+
+            rows: list[dict[str, str]] = []
+            for row_line in block[idx + 2 :]:
+                cells = _split_table_row(row_line)
+                if not cells or not any(cells):
+                    continue
+                row = {h: (cells[i] if i < len(cells) else "") for i, h in enumerate(headers)}
+                rows.append(row)
+            parsed_tables.append((headers, rows))
+            break
+
+    if not parsed_tables:
+        return [], []
+
+    for headers, rows in reversed(parsed_tables):
+        if rows:
+            return headers, rows
+    return parsed_tables[-1]
 
 
 def _extract_gold_table(evaluation) -> tuple[list[str], list[dict[str, str]]]:
@@ -169,14 +206,20 @@ def _identify_key_columns(headers: list[str], evaluation) -> list[str]:
 
 
 def _keys_match(pred_row: dict, gold_row: dict, key_cols: list[str]) -> bool:
+    if not key_cols:
+        return False
+    matched_non_empty = False
     for col in key_cols:
         pred_val = _normalize(pred_row.get(col, ""))
         gold_val = _normalize(gold_row.get(col, ""))
-        if not pred_val or not gold_val:
+        if not pred_val and not gold_val:
             continue
+        if not pred_val or not gold_val:
+            return False
+        matched_non_empty = True
         if _token_f1(pred_val, gold_val) < 0.5:
             return False
-    return True
+    return matched_non_empty
 
 
 def _row_f1(pred_row: dict, gold_row: dict, columns: list[str]) -> float:
