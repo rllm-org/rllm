@@ -50,6 +50,15 @@ def _image_to_data_uri(image_data) -> str:
     raise TypeError(f"Expected bytes or str, got {type(image_data).__name__}")
 
 
+def _format_image_for_log(img_data: object) -> str:
+    """Format an invalid image item safely for warning logs."""
+    if isinstance(img_data, str):
+        return img_data
+    if isinstance(img_data, bytes | bytearray | memoryview):
+        return f"<{len(img_data)} bytes>"
+    return f"<{type(img_data).__name__}>"
+
+
 def _build_vlm_content(text: str, image_items: list) -> list[dict]:
     """Build OpenAI multimodal content blocks (image_url + text)."""
     content: list[dict] = []
@@ -64,7 +73,7 @@ def _build_vlm_content(text: str, image_items: list) -> list[dict]:
                 }
             )
         except Exception as e:
-            logger.warning("Failed to load image %s: %s", img_data if isinstance(img_data, str) else f"<{len(img_data)} bytes>", e)
+            logger.warning("Failed to load image %s: %s", _format_image_for_log(img_data), e)
 
     content.append({"type": "text", "text": text})
     return content
