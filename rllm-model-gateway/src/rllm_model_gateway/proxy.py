@@ -288,7 +288,15 @@ class ReverseProxy:
         completions_body["add_special_tokens"] = False
 
         if is_stream:
-            return await self._handle_cumulative_streaming(request, request_body, completions_body, session_id, acc, token_ids)
+            return await self._handle_cumulative_streaming(
+                request,
+                request_body,
+                completions_body,
+                session_id,
+                acc,
+                token_ids,
+                originally_requested_logprobs,
+            )
         return await self._handle_cumulative_non_streaming(
             request,
             request_body,
@@ -329,24 +337,27 @@ class ReverseProxy:
             self.router.release(worker.url)
 
         try:
-            response_body = json.loads(content)
+            parsed_body = json.loads(content)
+            response_body = parsed_body if isinstance(parsed_body, dict) else {}
         except (json.JSONDecodeError, UnicodeDecodeError):
             response_body = {}
 
         latency_ms = (time.perf_counter() - t0) * 1000
 
-        prompt_token_ids = extract_prompt_token_ids(response_body) or token_ids
-        completion_token_ids = extract_completion_token_ids(response_body)
-
-        acc.ingest_turn(prompt_token_ids, completion_token_ids)
-        acc.update_prefix(request_body.get("messages", []))
+        if status_code < 400:
+            prompt_token_ids = extract_prompt_token_ids(response_body) or token_ids
+            completion_token_ids = extract_completion_token_ids(response_body)
+            if prompt_token_ids or completion_token_ids:
+                acc.ingest_turn(prompt_token_ids, completion_token_ids)
+                acc.update_prefix(request_body.get("messages", []))
 
         # Translate to chat format
         choices = response_body.get("choices") or []
         if choices:
             first_choice = choices[0]
             first_choice["message"] = {"role": "assistant", "content": first_choice.pop("text", "")}
-        response_body["object"] = "chat.completion"
+        if response_body:
+            response_body["object"] = "chat.completion"
 
         if session_id and response_body:
             trace = build_trace_record(session_id, request_body, response_body, latency_ms, weight_version=request.state.weight_version)
@@ -373,6 +384,7 @@ class ReverseProxy:
         session_id: str,
         acc: TokenAccumulator,
         token_ids: list[int],
+        originally_requested_logprobs: bool = False,
     ) -> StreamingResponse:
         """Streaming cumulative turn: stream from vLLM, translate chunks to chat format."""
         completions_body["stream"] = True
@@ -383,39 +395,17 @@ class ReverseProxy:
         raw_body = json.dumps(completions_body).encode()
 
         assert self._http is not None
-        upstream = self._http.stream(
-            method="POST",
-            url=url,
-            content=raw_body,
-            headers=headers,
-        )
-        retry_client: httpx.AsyncClient | None = None
         try:
-            resp = await upstream.__aenter__()
-        except (httpx.ReadError, httpx.ConnectError, httpx.RemoteProtocolError, httpx.TimeoutException) as first_exc:
-            logger.warning(
-                "Cumulative streaming connection error to %s (type=%s). Retrying.",
-                url,
-                type(first_exc).__name__,
-            )
-            retry_client = httpx.AsyncClient(
-                timeout=httpx.Timeout(timeout=None),
-                limits=httpx.Limits(max_connections=1, max_keepalive_connections=0),
-                follow_redirects=True,
-            )
-            retry_upstream = retry_client.stream(
+            upstream, retry_client, resp = await self._open_upstream_stream(
                 method="POST",
                 url=url,
-                content=raw_body,
+                raw_body=raw_body,
                 headers=headers,
+                log_label="Cumulative streaming connection error",
             )
-            try:
-                resp = await retry_upstream.__aenter__()
-                upstream = retry_upstream
-            except Exception:
-                await retry_client.aclose()
-                self.router.release(worker.url)
-                raise
+        except BaseException:
+            self.router.release(worker.url)
+            raise
 
         t0 = time.perf_counter()
         chunks: list[dict[str, Any]] = []
@@ -439,10 +429,9 @@ class ReverseProxy:
                     except json.JSONDecodeError:
                         continue
 
-                    chunks.append(chunk)
-
-                    # Translate completions chunk → chat chunk
-                    choices = chunk.get("choices", [])
+                    # Translate completions chunk → chat chunk (preserving token metadata
+                    # so build_trace_record_from_chunks captures content and token IDs)
+                    choices = chunk.get("choices") or []
                     chat_chunk: dict[str, Any] = {
                         "id": chunk.get("id", ""),
                         "object": "chat.completion.chunk",
@@ -450,6 +439,10 @@ class ReverseProxy:
                         "model": chunk.get("model", ""),
                         "choices": [],
                     }
+                    if "prompt_token_ids" in chunk:
+                        chat_chunk["prompt_token_ids"] = chunk["prompt_token_ids"]
+                    if "weight_version" in chunk:
+                        chat_chunk["weight_version"] = chunk["weight_version"]
                     if choices:
                         c = choices[0]
                         delta: dict[str, Any] = {}
@@ -459,13 +452,16 @@ class ReverseProxy:
                         text = c.get("text", "")
                         if text:
                             delta["content"] = text
-                        chat_chunk["choices"] = [
-                            {
-                                "index": 0,
-                                "delta": delta,
-                                "finish_reason": c.get("finish_reason"),
-                            }
-                        ]
+                        translated_choice: dict[str, Any] = {
+                            "index": 0,
+                            "delta": delta,
+                            "finish_reason": c.get("finish_reason"),
+                        }
+                        if "token_ids" in c:
+                            translated_choice["token_ids"] = c["token_ids"]
+                        if c.get("logprobs") is not None:
+                            translated_choice["logprobs"] = c["logprobs"]
+                        chat_chunk["choices"] = [translated_choice]
                     elif not chunk.get("usage"):
                         # Empty chunk with no usage either — nothing to forward
                         continue
@@ -473,7 +469,11 @@ class ReverseProxy:
                     if chunk.get("usage"):
                         chat_chunk["usage"] = chunk["usage"]
 
+                    chunks.append(chat_chunk)
+
                     sanitized = strip_vllm_fields(chat_chunk) if self.strip_vllm else chat_chunk
+                    if not originally_requested_logprobs:
+                        sanitized = _strip_logprobs(sanitized)
                     yield f"data: {json.dumps(sanitized)}\n\n"
 
             finally:
@@ -483,14 +483,15 @@ class ReverseProxy:
                 self.router.release(worker.url)
 
                 # Ingest accumulated token data
-                if chunks:
+                if chunks and resp.status_code < 400:
                     latency_ms = (time.perf_counter() - t0) * 1000
                     trace = build_trace_record_from_chunks(session_id, request_body, chunks, latency_ms, weight_version=request.state.weight_version)
                     prompt_ids = trace.prompt_token_ids or token_ids
                     completion_ids = trace.completion_token_ids
 
-                    acc.ingest_turn(prompt_ids, completion_ids)
-                    acc.update_prefix(request_body.get("messages", []))
+                    if prompt_ids or completion_ids:
+                        acc.ingest_turn(prompt_ids, completion_ids)
+                        acc.update_prefix(request_body.get("messages", []))
 
                     task = asyncio.create_task(self._safe_store(trace.trace_id, trace.session_id, trace.model_dump()))
                     self._pending_traces.add(task)
@@ -515,57 +516,30 @@ class ReverseProxy:
         originally_requested_logprobs: bool = False,
     ) -> StreamingResponse:
         if self.local_handler is not None:
-            return await self._handle_streaming_local(request_body, session_id, originally_requested_logprobs, request.state.weight_version)
+            return await self._handle_streaming_local(
+                request_body,
+                session_id,
+                originally_requested_logprobs,
+                request.state.weight_version,
+                is_chat_completions=request.url.path.endswith("/chat/completions"),
+            )
 
         worker = self.router.route(session_id)
         url = self._build_url(worker.api_url, request.url.path, str(request.url.query))
         headers = self._forward_headers(request)
 
         assert self._http is not None
-        upstream = self._http.stream(
-            method=request.method,
-            url=url,
-            content=raw_body,
-            headers=headers,
-        )
-        # Retry is needed because pooled TCP connections can go stale during the
-        # weight-update idle window: VPC silently drops idle sockets, and the next
-        # request on that socket fails with httpx.ReadError / RemoteProtocolError
-        # ("Server disconnected without sending a response") / ConnectError.
-        # Without retry, these transient failures propagate as failed rollouts and
-        # surface as ASGI exceptions in the agent loop.  The retry uses a fresh
-        # single-use client (no pool) so it cannot hit another stale socket.
-        # retry_client is non-None only when we fell back; event_generator's
-        # finally block closes it after streaming completes.
-        retry_client: httpx.AsyncClient | None = None
         try:
-            resp = await upstream.__aenter__()
-        except (httpx.ReadError, httpx.ConnectError, httpx.RemoteProtocolError, httpx.TimeoutException) as first_exc:
-            logger.warning(
-                "Connection error to %s (type=%s, msg=%s). Retrying with a fresh connection.",
-                url,
-                type(first_exc).__name__,
-                first_exc,
-            )
-
-            retry_client = httpx.AsyncClient(
-                timeout=httpx.Timeout(timeout=None),
-                limits=httpx.Limits(max_connections=1, max_keepalive_connections=0),
-                follow_redirects=True,
-            )
-            retry_upstream = retry_client.stream(
+            upstream, retry_client, resp = await self._open_upstream_stream(
                 method=request.method,
                 url=url,
-                content=raw_body,
+                raw_body=raw_body,
                 headers=headers,
+                log_label="Connection error",
             )
-            try:
-                resp = await retry_upstream.__aenter__()
-                upstream = retry_upstream
-            except Exception:
-                await retry_client.aclose()
-                self.router.release(worker.url)
-                raise
+        except BaseException:
+            self.router.release(worker.url)
+            raise
 
         t0 = time.perf_counter()
         chunks: list[dict[str, Any]] = []
@@ -644,6 +618,7 @@ class ReverseProxy:
         session_id: str | None,
         originally_requested_logprobs: bool = False,
         weight_version: int | None = None,
+        is_chat_completions: bool = False,
     ) -> StreamingResponse:
         """Handle streaming when using a local handler (fake-streaming)."""
         assert self.local_handler is not None
@@ -655,6 +630,15 @@ class ReverseProxy:
         if session_id and response_body:
             trace = build_trace_record(session_id, request_body, response_body, latency_ms, weight_version=weight_version)
             await self._persist(trace)
+
+            if self.cumulative_token_mode and is_chat_completions:
+                acc = self._get_accumulator(session_id)
+                if acc.turn_count == 0:
+                    prompt_ids = extract_prompt_token_ids(response_body)
+                    completion_ids = extract_completion_token_ids(response_body)
+                    if prompt_ids or completion_ids:
+                        acc.ingest_turn(prompt_ids, completion_ids)
+                        acc.update_prefix(request_body.get("messages", []))
 
         needs_strip_vllm = self.strip_vllm
         needs_strip_logprobs = not originally_requested_logprobs
@@ -743,6 +727,53 @@ class ReverseProxy:
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
+
+    async def _open_upstream_stream(
+        self,
+        *,
+        method: str,
+        url: str,
+        raw_body: bytes,
+        headers: dict[str, str],
+        log_label: str,
+    ):
+        """Open an upstream streaming response, retrying once on stale pooled sockets."""
+        assert self._http is not None
+        upstream = self._http.stream(
+            method=method,
+            url=url,
+            content=raw_body,
+            headers=headers,
+        )
+        retry_client: httpx.AsyncClient | None = None
+        try:
+            resp = await upstream.__aenter__()
+        except (httpx.ReadError, httpx.ConnectError, httpx.RemoteProtocolError, httpx.TimeoutException) as first_exc:
+            logger.warning(
+                "%s to %s (type=%s, msg=%s). Retrying with a fresh connection.",
+                log_label,
+                url,
+                type(first_exc).__name__,
+                first_exc,
+            )
+            retry_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(timeout=None),
+                limits=httpx.Limits(max_connections=1, max_keepalive_connections=0),
+                follow_redirects=True,
+            )
+            retry_upstream = retry_client.stream(
+                method=method,
+                url=url,
+                content=raw_body,
+                headers=headers,
+            )
+            try:
+                resp = await retry_upstream.__aenter__()
+                upstream = retry_upstream
+            except BaseException:
+                await retry_client.aclose()
+                raise
+        return upstream, retry_client, resp
 
     async def _send_with_retry(
         self,
