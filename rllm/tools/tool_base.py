@@ -49,6 +49,14 @@ class ToolOutput:
         return str(self)
 
 
+def _is_callable_override(attr: Any, base_method: Any) -> bool:
+    """Return True if *attr* is a callable other than *base_method*."""
+    if attr is None or not callable(attr):
+        return False
+    func = attr.__func__ if inspect.ismethod(attr) else attr
+    return func is not base_method
+
+
 class Tool:
     """
     Abstract base class for all tools that provides a common interface.
@@ -139,7 +147,7 @@ class Tool:
         Make the tool instance callable.
         - If use_async is True, delegates to async_forward
         - If use_async is False, delegates to forward
-        - If use_async is None (default), uses async_forward if implemented, otherwise forward
+        - If use_async is None, uses async_forward if overridden, otherwise forward
 
         Args:
             *args: Positional arguments to pass to the implementation
@@ -149,16 +157,20 @@ class Tool:
         Returns:
             Any: The result of the tool execution, which may be a coroutine if using async_forward
         """
+        async_attr = getattr(self, "async_forward", None)
+        forward_attr = getattr(self, "forward", None)
+        has_async = _is_callable_override(async_attr, Tool.async_forward)
+        has_sync = _is_callable_override(forward_attr, Tool.forward) or (callable(forward_attr) and self.function is not None)
 
-        has_async = inspect.isfunction(self.__class__.async_forward) or self.__class__.async_forward is Tool.async_forward
-        has_sync = not (inspect.isfunction(self.__class__.forward) and self.__class__.forward is Tool.forward)
         # Explicit routing based on use_async flag
         if use_async is True:
-            if has_async:
+            if callable(async_attr) and (has_async or has_sync):
                 return self.async_forward(*args, **kwargs)
             else:
                 raise NotImplementedError(f"Tool {self.__class__.__name__} does not implement async_forward() but use_async=True was specified.")
         elif use_async is False:
+            if not callable(forward_attr):
+                raise NotImplementedError(f"Tool {self.__class__.__name__} does not implement forward() but use_async=False was specified.")
             return self.forward(*args, **kwargs)
 
         # Auto-detect implementation if use_async is None
