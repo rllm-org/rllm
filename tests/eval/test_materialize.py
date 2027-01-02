@@ -190,4 +190,49 @@ def test_bytes_in_non_vlm_dataset_replaced_with_placeholder(tmp_path):
     rows = [{"question": "x?", "blob": b"hello"}]
     bench = materialize_benchmark("ds", "test", rows, {"instruction_field": "question"}, benchmark_root=tmp_path)
     row = json.loads((bench / "data" / "test.jsonl").read_text().splitlines()[0])
-    assert row["blob"].startswith("<bytes:")
+    assert row["blob"] == "<bytes:5>"
+
+
+def test_mixed_list_and_nested_bytes_preserved_with_placeholders(tmp_path):
+    rows = [
+        {
+            "question": "x?",
+            "mixed_list": ["caption", b"\x89PNG", b"ab"],
+            "nested_dict": {"meta": {"blob": b"xyz", "width": 64}},
+        }
+    ]
+    bench = materialize_benchmark("ds", "test", rows, {"instruction_field": "question"}, benchmark_root=tmp_path)
+    row = json.loads((bench / "data" / "test.jsonl").read_text().splitlines()[0])
+    assert row["mixed_list"] == ["caption", "<bytes:4>", "<bytes:2>"]
+    assert row["nested_dict"] == {"meta": {"blob": "<bytes:3>", "width": 64}}
+
+
+def test_circular_reference_and_unhashable_dict_keys_fallback_cleanly(tmp_path):
+    cyclic: dict = {}
+    cyclic["self"] = cyclic
+    rows = [{"question": "x?", "cycle": cyclic, "tuple_key": {(1, 2): "val"}}]
+    bench = materialize_benchmark("ds", "test", rows, {"instruction_field": "question"}, benchmark_root=tmp_path)
+    row = json.loads((bench / "data" / "test.jsonl").read_text().splitlines()[0])
+    assert isinstance(row["cycle"], str) and "self" in row["cycle"]
+    assert isinstance(row["tuple_key"], str) and "val" in row["tuple_key"]
+
+
+def test_vlm_mixed_rows_and_non_mutation(tmp_path):
+    pil = pytest.importorskip("PIL.Image")
+    img = pil.new("CMYK", (4, 4), color=(0, 255, 0, 0))
+    text_row = {"question": "no image", "choices": ["a", "b"], "meta": {"k": 1}}
+    img_row = {"question": "mixed", "attachments": ["note", img, b"raw"]}
+    rows = [text_row, img_row]
+
+    bench = materialize_benchmark("vlm_mix", "test", rows, {"category": "vlm", "instruction_field": "question"}, benchmark_root=tmp_path)
+    lines = (bench / "data" / "test.jsonl").read_text().splitlines()
+    r0 = json.loads(lines[0])
+    r1 = json.loads(lines[1])
+    assert r0 == text_row
+    assert r1["attachments"][0] == "note"
+    assert r1["attachments"][1].startswith("images/")
+    assert r1["attachments"][2].startswith("images/")
+    assert (bench / r1["attachments"][1]).is_file()
+    assert (bench / r1["attachments"][2]).is_file()
+    # Original img_row list must not be mutated in place
+    assert isinstance(img_row["attachments"][1], pil.Image)
