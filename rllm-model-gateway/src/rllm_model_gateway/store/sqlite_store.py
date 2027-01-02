@@ -118,10 +118,11 @@ class SqliteTraceStore:
         now = time.time()
         await conn.execute(
             """
-            INSERT OR REPLACE INTO traces (trace_id, data, created_at)
-            VALUES (?, ?, COALESCE((SELECT created_at FROM traces WHERE trace_id = ?), ?))
+            INSERT INTO traces (trace_id, data, created_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(trace_id) DO UPDATE SET data = excluded.data
             """,
-            (trace_id, json.dumps(data), trace_id, now),
+            (trace_id, json.dumps(data), now),
         )
         await conn.execute(
             """
@@ -136,12 +137,11 @@ class SqliteTraceStore:
 
     async def get_trace(self, trace_id: str) -> dict[str, Any] | None:
         conn = await self._get_conn()
-        conn.row_factory = aiosqlite.Row
-        async with conn.execute("SELECT * FROM traces WHERE trace_id = ?", (trace_id,)) as cur:
+        async with conn.execute("SELECT data FROM traces WHERE trace_id = ?", (trace_id,)) as cur:
             row = await cur.fetchone()
             if row is None:
                 return None
-            return json.loads(row["data"])
+            return json.loads(row[0])
 
     async def get_session_traces(
         self,
@@ -149,8 +149,9 @@ class SqliteTraceStore:
         since: float | None = None,
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
+        if limit is not None and limit <= 0:
+            return []
         conn = await self._get_conn()
-        conn.row_factory = aiosqlite.Row
         sql = """
             SELECT t.data FROM traces t
             INNER JOIN trace_sessions ts ON t.trace_id = ts.trace_id
@@ -167,36 +168,37 @@ class SqliteTraceStore:
 
         async with conn.execute(sql, params) as cur:
             rows = await cur.fetchall()
-        return [json.loads(r["data"]) for r in rows]
+        return [json.loads(r[0]) for r in rows]
 
     async def delete_session(self, session_id: str) -> int:
         conn = await self._get_conn()
-        # Find trace_ids unique to this session (not shared with others)
-        async with conn.execute(
-            """
-            SELECT ts1.trace_id FROM trace_sessions ts1
-            WHERE ts1.session_id = ?
-            AND NOT EXISTS (
-                SELECT 1 FROM trace_sessions ts2
-                WHERE ts2.trace_id = ts1.trace_id AND ts2.session_id != ?
-            )
-            """,
-            (session_id, session_id),
-        ) as cur:
-            unique_rows = await cur.fetchall()
-        unique_ids = [r[0] for r in unique_rows]
+        try:
+            # Delete traces unique to this session directly in SQLite.
+            # ON DELETE CASCADE removes their trace_sessions rows, while
+            # cur.rowcount counts only rows deleted directly from `traces`.
+            async with conn.execute(
+                """
+                DELETE FROM traces
+                WHERE trace_id IN (
+                    SELECT ts1.trace_id FROM trace_sessions ts1
+                    WHERE ts1.session_id = ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM trace_sessions ts2
+                          WHERE ts2.trace_id = ts1.trace_id AND ts2.session_id != ?
+                      )
+                )
+                """,
+                (session_id, session_id),
+            ) as cur:
+                deleted_count = cur.rowcount
 
-        # Delete junction rows for this session
-        await conn.execute("DELETE FROM trace_sessions WHERE session_id = ?", (session_id,))
-        # Delete orphaned traces
-        if unique_ids:
-            placeholders = ",".join("?" * len(unique_ids))
-            await conn.execute(
-                f"DELETE FROM traces WHERE trace_id IN ({placeholders})",
-                unique_ids,
-            )
-        await conn.commit()
-        return len(unique_ids)
+            # Delete remaining junction rows for traces shared with other sessions.
+            await conn.execute("DELETE FROM trace_sessions WHERE session_id = ?", (session_id,))
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+        return deleted_count
 
     async def list_sessions(
         self,
