@@ -25,16 +25,47 @@ from typing import Any
 
 from rllm.types import Episode
 
+_ASCII_SANITIZE_TABLE = str.maketrans({i: (chr(i) if chr(i).isalnum() or chr(i) in "-_." else "_") for i in range(128)})
+_UNSAFE_CHAR_RE: Any = None
+
+_JSON_TYPES_READY = False
+_DC_IS_DATACLASS: Any = None
+_DC_FIELDS: Any = None
+_NP_MOD: Any = None
+_NP_TYPES: tuple[type, ...] | None = None
+
+
+def _init_json_types() -> None:
+    global _JSON_TYPES_READY, _DC_IS_DATACLASS, _DC_FIELDS, _NP_MOD, _NP_TYPES
+    from dataclasses import fields as dc_fields
+    from dataclasses import is_dataclass as dc_is_dataclass
+
+    _DC_IS_DATACLASS = dc_is_dataclass
+    _DC_FIELDS = dc_fields
+    try:
+        import numpy as np
+
+        _NP_MOD = np
+        _NP_TYPES = (np.ndarray, np.integer, np.floating, np.bool_)
+    except ImportError:
+        _NP_MOD = None
+        _NP_TYPES = None
+    _JSON_TYPES_READY = True
+
 
 def _sanitize(s: str) -> str:
     """Make ``s`` safe to use as a single path component."""
-    out = []
-    for ch in str(s):
-        if ch.isalnum() or ch in "-_.":
-            out.append(ch)
-        else:
-            out.append("_")
-    return "".join(out) or "_"
+    global _UNSAFE_CHAR_RE
+    text = s if type(s) is str else str(s)
+    if not text:
+        return "_"
+    if text.isascii():
+        return text.translate(_ASCII_SANITIZE_TABLE)
+    if _UNSAFE_CHAR_RE is None:
+        import re
+
+        _UNSAFE_CHAR_RE = re.compile(r"[^\w.-]")
+    return _UNSAFE_CHAR_RE.sub("_", text)
 
 
 def _json_default(obj: Any) -> Any:
@@ -45,23 +76,34 @@ def _json_default(obj: Any) -> Any:
     dicts so the visualizer can render structured fields like
     ``task.instruction`` rather than a single ``repr`` string.
     """
-    import dataclasses
-
-    import numpy as np
-
-    if isinstance(obj, np.integer):
-        return int(obj)
-    if isinstance(obj, np.floating):
-        return float(obj)
-    if isinstance(obj, np.ndarray):
-        return obj.tolist()
-    if isinstance(obj, np.bool_):
-        return bool(obj)
+    if not _JSON_TYPES_READY:
+        _init_json_types()
     if isinstance(obj, Path):
         return str(obj)
-    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        return dataclasses.asdict(obj)
+    np_types = _NP_TYPES
+    if np_types is not None and isinstance(obj, np_types):
+        if isinstance(obj, _NP_MOD.ndarray):
+            return obj.tolist()
+        if isinstance(obj, _NP_MOD.integer):
+            return int(obj)
+        if isinstance(obj, _NP_MOD.floating):
+            return float(obj)
+        return bool(obj)
+    if _DC_IS_DATACLASS(obj) and not isinstance(obj, type):
+        return {f.name: getattr(obj, f.name) for f in _DC_FIELDS(obj)}
     return str(obj)
+
+
+def _serialize_episode(idx: int, episode: Episode) -> str:
+    """Serialize ``episode`` with ``eval_idx`` stamped via Pydantic's Rust JSON encoder."""
+    payload = episode.model_dump_json(indent=2, fallback=_json_default)
+    end = payload.rfind("}")
+    if end == -1:
+        return payload
+    prefix = payload[:end].rstrip()
+    if prefix == "{":
+        return f'{{\n  "eval_idx": {idx}\n}}'
+    return f'{prefix},\n  "eval_idx": {idx}\n}}'
 
 
 class EvalEpisodeStore:
@@ -93,14 +135,15 @@ class EvalEpisodeStore:
             task_id = episode.id
         return self.episodes_dir / f"episode_{idx:06d}_{_sanitize(task_id)}.json"
 
+    _episodes_dir_ready: bool = False
+
     def write(self, idx: int, episode: Episode) -> Path:
         """Serialize ``episode`` to its own JSON file and return the path."""
-        self.episodes_dir.mkdir(parents=True, exist_ok=True)
+        if not self._episodes_dir_ready:
+            self.episodes_dir.mkdir(parents=True, exist_ok=True)
+            self._episodes_dir_ready = True
         path = self.episode_path(idx, episode)
-        data = episode.model_dump(mode="json")
-        # Stamp the eval-time idx into the saved episode so consumers
-        # (e.g. the visualizer) can cross-reference EvalResult.items.
-        data["eval_idx"] = idx
+        payload = _serialize_episode(idx, episode)
         with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, default=_json_default)
+            f.write(payload)
         return path
