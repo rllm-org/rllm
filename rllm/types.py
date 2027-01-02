@@ -91,6 +91,28 @@ class Task:
 _DEFAULT_TRAJ_NAME = "default_traj_name"
 
 
+_IMMUTABLE_MESSAGE_VALUE_TYPES = frozenset((str, int, float, bool, type(None)))
+
+
+def _copy_chat_completions(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Copy chat_completions, using shallow dict.copy() for flat dicts with immutable values."""
+    copied: list[dict[str, Any]] = []
+    append = copied.append
+    immutable = _IMMUTABLE_MESSAGE_VALUE_TYPES
+    dc = deepcopy
+    for msg in messages:
+        if type(msg) is dict:
+            for v in msg.values():
+                if type(v) not in immutable:
+                    append(dc(msg))
+                    break
+            else:
+                append(msg.copy())
+        else:
+            append(dc(msg))
+    return copied
+
+
 class Action(BaseModel):
     """Wraps an arbitrary action emitted by an agent."""
 
@@ -147,7 +169,8 @@ class Step(BaseModel):
         self.metadata = value
 
     def model_post_init(self, __context: Any) -> None:
-        self.chat_completions = deepcopy(self.chat_completions)
+        if self.chat_completions:
+            self.chat_completions = _copy_chat_completions(self.chat_completions)
         if self.model_output is None:
             return
         # backfill fields like prompt_ids, response_ids, logprobs, etc.
