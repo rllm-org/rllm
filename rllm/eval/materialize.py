@@ -38,6 +38,18 @@ from rllm import paths
 
 logger = logging.getLogger(__name__)
 
+_UNSET = object()
+_PIL_IMAGE_TYPE: Any = _UNSET
+
+
+def _json_default(obj: Any) -> str:
+    if isinstance(obj, bytes):
+        return f"<bytes:{len(obj)}>"
+    return str(obj)
+
+
+_JSONL_ENCODER = json.JSONEncoder(ensure_ascii=False, default=_json_default)
+
 
 def materialize_benchmark(
     name: str,
@@ -92,12 +104,17 @@ def _write_data_jsonl(bench_dir: Path, split: str, rows: list[dict], catalog_ent
     if images_dir is not None:
         images_dir.mkdir(exist_ok=True)
 
+    encode = _JSONL_ENCODER.encode
     with out_path.open("w", encoding="utf-8") as f:
+        write = f.write
         for idx, row in enumerate(rows):
             if is_vlm:
                 row = _extract_images_from_row(row, idx, images_dir)
-            cleaned = _strip_non_serializable(row)
-            f.write(json.dumps(cleaned, ensure_ascii=False) + "\n")
+            try:
+                line = encode(row)
+            except (TypeError, ValueError):
+                line = encode(_strip_non_serializable(row))
+            write(line + "\n")
 
 
 def _extract_images_from_row(row: dict, row_idx: int, images_dir: Path) -> dict:
@@ -107,39 +124,82 @@ def _extract_images_from_row(row: dict, row_idx: int, images_dir: Path) -> dict:
     either. Each image is written under ``images/<idx>_<col>[_n].png``;
     the column value becomes the path string (or list of paths).
     """
-    out: dict = {}
+    pil_type = _get_pil_image_type()
+    out: dict | None = None
     for col, value in row.items():
-        out[col] = _replace_images(value, row_idx, col, images_dir)
-    return out
+        t = type(value)
+        if t is str or t is int or t is float or t is bool or value is None:
+            if out is not None:
+                out[col] = value
+            continue
+        if t is bytes or isinstance(value, bytes) or (pil_type is not None and isinstance(value, pil_type)):
+            if out is None:
+                out = dict(row)
+            path = images_dir / f"{row_idx}_{col}.png"
+            _save_image(value, path)
+            out[col] = f"images/{path.name}"
+        elif t is list and value:
+            replaced: list | None = None
+            for n, item in enumerate(value):
+                it = type(item)
+                if it is bytes or (
+                    it is not str and it is not int and it is not float and it is not bool and item is not None and (isinstance(item, bytes) or (pil_type is not None and isinstance(item, pil_type)))
+                ):
+                    if replaced is None:
+                        replaced = list(value)
+                    path = images_dir / f"{row_idx}_{col}_{n}.png"
+                    _save_image(item, path)
+                    replaced[n] = f"images/{path.name}"
+            if replaced is not None:
+                if out is None:
+                    out = dict(row)
+                out[col] = replaced
+        elif out is not None:
+            out[col] = value
+    return out if out is not None else row
 
 
 def _replace_images(value, row_idx: int, col: str, images_dir: Path):
     """If *value* is image-like, save it and return the relative path."""
+    t = type(value)
+    if t is str or t is int or t is float or t is bool or value is None:
+        return value
     if _is_pil_image(value) or isinstance(value, bytes):
         path = images_dir / f"{row_idx}_{col}.png"
         _save_image(value, path)
         return f"images/{path.name}"
-    if isinstance(value, list):
-        replaced = []
-        any_image = False
+    if t is list and value:
+        replaced = None
         for n, item in enumerate(value):
-            if _is_pil_image(item) or isinstance(item, bytes):
+            it = type(item)
+            if it is bytes or (it is not str and it is not int and it is not float and it is not bool and item is not None and (_is_pil_image(item) or isinstance(item, bytes))):
+                if replaced is None:
+                    replaced = list(value)
                 path = images_dir / f"{row_idx}_{col}_{n}.png"
                 _save_image(item, path)
-                replaced.append(f"images/{path.name}")
-                any_image = True
-            else:
-                replaced.append(item)
-        return replaced if any_image else value
+                replaced[n] = f"images/{path.name}"
+        return replaced if replaced is not None else value
     return value
 
 
+def _get_pil_image_type():
+    global _PIL_IMAGE_TYPE
+    if _PIL_IMAGE_TYPE is _UNSET:
+        try:
+            from PIL.Image import Image as PILImage
+
+            _PIL_IMAGE_TYPE = PILImage
+        except ImportError:
+            _PIL_IMAGE_TYPE = None
+    return _PIL_IMAGE_TYPE
+
+
 def _is_pil_image(value) -> bool:
-    try:
-        from PIL.Image import Image as PILImage
-    except ImportError:
+    t = type(value)
+    if t is str or t is int or t is float or t is bool or value is None:
         return False
-    return isinstance(value, PILImage)
+    pil_type = _get_pil_image_type()
+    return pil_type is not None and isinstance(value, pil_type)
 
 
 def _save_image(value, path: Path) -> None:
@@ -202,19 +262,22 @@ def _write_dataset_toml(bench_dir: Path, name: str, catalog_entry: dict) -> None
 def _strip_non_serializable(row: dict) -> dict:
     """Replace bytes/non-JSON values with placeholders so jsonl works.
 
-    Binary columns (image bytes, audio bytes) are dropped; their parquet
-    sibling still has them.
+    Binary columns (image bytes, audio bytes) are replaced with ``<bytes:N>``
+    placeholders (including inside mixed lists and nested containers); their
+    parquet sibling still has the raw bytes.
     """
     out: dict = {}
+    encode = _JSONL_ENCODER.encode
+    loads = json.loads
     for k, v in row.items():
-        if isinstance(v, bytes):
+        t = type(v)
+        if t is str or t is int or t is float or t is bool or v is None:
+            out[k] = v
+        elif t is bytes or isinstance(v, bytes):
             out[k] = f"<bytes:{len(v)}>"
-        elif isinstance(v, list) and v and isinstance(v[0], bytes):
-            out[k] = [f"<bytes:{len(b)}>" if isinstance(b, bytes) else b for b in v]
         else:
             try:
-                json.dumps(v)
-                out[k] = v
+                out[k] = loads(encode(v))
             except (TypeError, ValueError):
                 out[k] = str(v)
     return out
