@@ -31,17 +31,80 @@ def _pass_at_k(per_task_counts: list[tuple[int, int]], k: int) -> float:
     subset of the n attempts contains at least one success. Tasks with fewer
     than ``k`` attempts fall back to their empirical any-pass rate.
     """
-    from math import comb
-
-    scores = []
+    total = 0.0
+    count = 0
     for n, c in per_task_counts:
-        if n < k:
-            scores.append(1.0 if c > 0 else 0.0)
-        elif n - c < k:
-            scores.append(1.0)
+        count += 1
+        if c <= 0:
+            continue
+        if k <= 0:
+            if n - c < k:
+                total += 1.0
+            continue
+        if n < k or n - c < k:
+            total += 1.0
+            continue
+        if k <= c:
+            steps = k
+            d = c
         else:
-            scores.append(1.0 - comb(n - c, k) / comb(n, k))
-    return sum(scores) / len(scores) if scores else 0.0
+            steps = c
+            d = k
+        p = d / n
+        for j in range(1, steps):
+            p += (1.0 - p) * d / (n - j)
+        total += p
+    return total / count if count else 0.0
+
+
+def _pass_at_k_all(per_task_counts: list[tuple[int, int]], max_k: int) -> dict[int, float]:
+    """Compute unbiased pass@k for all ``k = 1..max_k`` in a single pass.
+
+    Advances the cancellation-free recurrence ``p_k = p_{k-1} + (1 - p_{k-1}) * c / (n - k + 1)``
+    across ``k <= n - c``, accumulates the constant ``1.0`` tail ``k > n - c`` via a difference
+    array, and aggregates identical ``(n, c)`` counts when many tasks share ``n``.
+    """
+    num_tasks = len(per_task_counts)
+    if num_tasks == 0 or max_k <= 0:
+        return {}
+
+    by_n: dict[int, list[int]] = {}
+    for n, c in per_task_counts:
+        if c > 0:
+            by_n.setdefault(n, []).append(c)
+
+    totals = [0.0] * (max_k + 1)
+    ones_diff = [0.0] * (max_k + 2)
+
+    for n, cs in by_n.items():
+        if len(cs) >= 8 or (len(cs) > 1 and len(cs) > n):
+            freq: dict[int, int] = {}
+            for c in cs:
+                freq[c] = freq.get(c, 0) + 1
+            weighted = list(freq.items())
+        else:
+            weighted = [(c, 1) for c in cs]
+
+        for c, w in weighted:
+            active_end = n - c
+            end = active_end if active_end < max_k else max_k
+            if end > 0:
+                p = c / n
+                totals[1] += p * w
+                if end > 1:
+                    for j in range(1, end):
+                        p += (1.0 - p) * c / (n - j)
+                        totals[j + 1] += p * w
+            tail_start = end + 1
+            if tail_start <= max_k:
+                ones_diff[tail_start] += w
+
+    result: dict[int, float] = {}
+    running_ones = 0.0
+    for k in range(1, max_k + 1):
+        running_ones += ones_diff[k]
+        result[k] = (totals[k] + running_ones) / num_tasks
+    return result
 
 
 @dataclass
@@ -71,26 +134,33 @@ class EvalResult:
         ``k = 1..attempts`` by grouping items on their task ``idx``.
         """
         total = len(items)
-        correct = sum(1 for item in items if item.is_correct)
-        errors = sum(1 for item in items if item.error is not None)
+        correct = 0
+        errors = 0
+        task_totals: dict[int, int] = {}
+        task_correct: dict[int, int] = {}
+        signal_sums: dict[str, float] = {}
+        signal_counts: dict[str, int] = {}
+        track_attempts = attempts > 1 and total > 0
+        for item in items:
+            is_correct = item.is_correct
+            if is_correct:
+                correct += 1
+            if item.error is not None:
+                errors += 1
+            if track_attempts:
+                idx = item.idx
+                task_totals[idx] = task_totals.get(idx, 0) + 1
+                if is_correct:
+                    task_correct[idx] = task_correct.get(idx, 0) + 1
+            if item.signals:
+                for name, value in item.signals.items():
+                    signal_sums[name] = signal_sums.get(name, 0.0) + value
+                    signal_counts[name] = signal_counts.get(name, 0) + 1
+
         score = correct / total if total > 0 else 0.0
         timestamp = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M%S")
 
-        pass_at: dict[int, float] = {}
-        if attempts > 1 and items:
-            by_task: dict[int, list[EvalItem]] = {}
-            for item in items:
-                by_task.setdefault(item.idx, []).append(item)
-            counts = [(len(group), sum(1 for i in group if i.is_correct)) for group in by_task.values()]
-            pass_at = {k: _pass_at_k(counts, k) for k in range(1, attempts + 1)}
-
-        # Compute signal averages
-        signal_sums: dict[str, float] = {}
-        signal_counts: dict[str, int] = {}
-        for item in items:
-            for name, value in item.signals.items():
-                signal_sums[name] = signal_sums.get(name, 0.0) + value
-                signal_counts[name] = signal_counts.get(name, 0) + 1
+        pass_at: dict[int, float] = _pass_at_k_all([(n, task_correct.get(idx, 0)) for idx, n in task_totals.items()], attempts) if track_attempts else {}
         signal_averages = {name: signal_sums[name] / signal_counts[name] for name in signal_sums}
 
         return cls(
