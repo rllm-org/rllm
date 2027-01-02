@@ -47,7 +47,7 @@ class PythonInterpreter(CodeTool):
 
     def _init_backend(self):
         """Initialize the selected backend interpreter."""
-        if self.backend_type == "local":
+        if self.backend_type in ("local", "lcb"):
             self.backend: LCBPythonInterpreter | E2BPythonInterpreter | TogetherCodeTool = LCBPythonInterpreter()
         elif self.backend_type == "e2b":
             self.backend = E2BPythonInterpreter(n_sandboxes=self.n_sandboxes, api_key=self.api_key)
