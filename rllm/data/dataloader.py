@@ -58,17 +58,36 @@ class StatefulTaskDataLoader:
 
     def __iter__(self) -> Iterator[list[dict[str, Any]]]:
         """Yield ``list[dict]`` task-dict batches for one epoch."""
-        order = self._order(self._epoch)
-        n = len(order)
+        from rllm.data.dataset import Dataset
+
         pos = self._cursor
-        while pos < n:
-            end = pos + self._batch_size
-            if end > n and self._drop_last:
-                break
-            batch = [self._dataset[i] for i in order[pos:end]]
-            pos = end
-            self._cursor = pos
-            yield batch
+        bs = self._batch_size
+        drop_last = self._drop_last
+
+        if type(self._dataset) is Dataset:
+            items = list(self._dataset.data)
+            if self._shuffle:
+                random.Random(self._seed + self._epoch).shuffle(items)
+            n = len(items)
+            while pos < n:
+                end = pos + bs
+                if end > n and drop_last:
+                    break
+                batch = items[pos:end]
+                pos = end
+                self._cursor = pos
+                yield batch
+        else:
+            order = self._order(self._epoch)
+            n = len(order)
+            while pos < n:
+                end = pos + bs
+                if end > n and drop_last:
+                    break
+                batch = [self._dataset[i] for i in order[pos:end]]
+                pos = end
+                self._cursor = pos
+                yield batch
         # Epoch exhausted: advance to the next epoch for the next pass.
         self._epoch += 1
         self._cursor = 0

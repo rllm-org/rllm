@@ -52,11 +52,12 @@ class Dataset:
         if n <= 0:
             raise ValueError("Repeat count must be positive")
 
-        # Create repeated data with adjacent copies
-        repeated_data = []
-        for item in self.data:
-            # Add n copies of this item consecutively
-            repeated_data.extend([item.copy() for _ in range(n)])
+        data = self.data
+        if n == 1:
+            repeated_data = [item.copy() for item in data]
+        else:
+            # Create repeated data with adjacent distinct shallow copies in a single pass
+            repeated_data = [item.copy() for item in data for _ in range(n)]
 
         return Dataset(data=repeated_data, name=self.name, split=self.split)
 
@@ -71,13 +72,12 @@ class Dataset:
         """
         import random
 
-        indices = list(range(len(self.data)))
+        shuffled_data = list(self.data)
         if seed is not None:
-            random.Random(seed).shuffle(indices)
+            random.Random(seed).shuffle(shuffled_data)
         else:
-            random.shuffle(indices)
+            random.shuffle(shuffled_data)
 
-        shuffled_data = [self.data[i] for i in indices]
         return Dataset(data=shuffled_data, name=self.name, split=self.split)
 
     def select(self, indices: list[int] | range) -> "Dataset":
@@ -89,10 +89,45 @@ class Dataset:
         Returns:
             Dataset: A new dataset with selected examples
         """
+        data = self.data
+        n = len(data)
         if isinstance(indices, range):
-            indices = list(indices)
+            if n == 0 or not indices:
+                return Dataset(data=[], name=self.name, split=self.split)
+            start, _, step = indices.start, indices.stop, indices.step
+            if step > 0:
+                first = start
+                last = indices[-1]
+                if last < 0 or first >= n:
+                    return Dataset(data=[], name=self.name, split=self.split)
+                if first >= 0:
+                    new_start = first
+                else:
+                    new_start = first + ((-first + step - 1) // step) * step
+                    if new_start >= n:
+                        return Dataset(data=[], name=self.name, split=self.split)
+                new_stop = last + 1 if last < n else n
+                return Dataset(data=data[new_start:new_stop:step], name=self.name, split=self.split)
 
-        selected_data = [self.data[i] for i in indices if 0 <= i < len(self.data)]
+            first = start
+            last = indices[-1]
+            if first < 0 or last >= n:
+                return Dataset(data=[], name=self.name, split=self.split)
+            pos_step = -step
+            if first < n:
+                new_start = first
+            else:
+                new_start = first - ((first - (n - 1) + pos_step - 1) // pos_step) * pos_step
+                if new_start < 0:
+                    return Dataset(data=[], name=self.name, split=self.split)
+            if last > 1:
+                return Dataset(data=data[new_start : last - 1 : step], name=self.name, split=self.split)
+            if last == 0:
+                return Dataset(data=data[new_start::step], name=self.name, split=self.split)
+            min_valid = 1 if last == 1 else new_start % pos_step
+            return Dataset(data=data[min_valid : new_start + 1 : pos_step][::-1], name=self.name, split=self.split)
+
+        selected_data = [data[i] for i in indices if 0 <= i < n]
         return Dataset(data=selected_data, name=self.name, split=self.split)
 
     def get_data_path(self) -> str | None:
@@ -269,9 +304,9 @@ class DatasetRegistry:
                     try:
                         import polars as pl
 
-                        num = len(pl.read_parquet(target))
-                        split_info["num_examples"] = num
-                        split_info["fields"] = list(pl.read_parquet(target).columns)
+                        df = pl.read_parquet(target)
+                        split_info["num_examples"] = len(df)
+                        split_info["fields"] = list(df.columns)
                     except Exception:
                         pass
                 v2_entry["splits"][split] = split_info
@@ -395,9 +430,7 @@ class DatasetRegistry:
             reader = ipc.open_file(f)
             table = reader.read_all()
 
-        col_dict = {name: table.column(name).to_pylist() for name in table.column_names}
-        num_rows = table.num_rows
-        return [{col: col_dict[col][i] for col in col_dict} for i in range(num_rows)]
+        return table.to_pylist()
 
     @classmethod
     def _wrap_binary_columns_for_parquet(cls, data_list: list[dict[str, Any]], bin_cols: list[str]) -> list[dict[str, Any]]:
